@@ -34,7 +34,13 @@ import type {
   Store,
   TaskSnapshot,
 } from "../store.js";
-import { atomicWrite, readFileSafe, withLock, withLocks } from "./lock.js";
+import {
+  atomicRemove,
+  atomicWrite,
+  readFileSafe,
+  withLock,
+  withLocks,
+} from "./lock.js";
 import { taskVersion } from "../task-version.js";
 import {
   type BacklogDoc,
@@ -787,9 +793,10 @@ export class MarkdownStore implements Store {
       task.updated = this.now();
       found.entry.dirty = true;
       let archivePublication: string | undefined;
+      let archiveRestorePoint: ArchiveRestorePoint | undefined;
       if (archivedTask) {
         this.assertUnchanged(loaded);
-        const archiveRestorePoint = this.captureArchiveRestorePoint(
+        archiveRestorePoint = this.captureArchiveRestorePoint(
           this.noteArchivePath,
         );
         archivePublication = this.appendNoteArchive(
@@ -798,13 +805,18 @@ export class MarkdownStore implements Store {
         );
         markChanged("archive");
       }
-      this.persist(loaded);
-      if (archivePublication !== undefined) {
-        this.publishArchiveOrRollback(
+      if (
+        archivePublication !== undefined &&
+        archiveRestorePoint !== undefined
+      ) {
+        this.publishArchiveThenBacklog(
           this.noteArchivePath,
           archivePublication,
+          archiveRestorePoint,
           loaded,
         );
+      } else {
+        this.persist(loaded);
       }
       const published = this.load();
       const publishedEntry = this.findEntry(published, id);
@@ -1242,21 +1254,27 @@ export class MarkdownStore implements Store {
       }
 
       let archivePublication: string | undefined;
+      let archiveRestorePoint: ArchiveRestorePoint | undefined;
       if (options.archive) {
         this.assertUnchanged(loaded);
-        const archiveRestorePoint = this.captureArchiveRestorePoint();
+        archiveRestorePoint = this.captureArchiveRestorePoint();
         archivePublication = this.appendArchive(
           archiveRestorePoint,
           archivedLines,
         );
       }
-      this.persist(loaded);
-      if (archivePublication !== undefined) {
-        this.publishArchiveOrRollback(
+      if (
+        archivePublication !== undefined &&
+        archiveRestorePoint !== undefined
+      ) {
+        this.publishArchiveThenBacklog(
           this.archivePath,
           archivePublication,
+          archiveRestorePoint,
           loaded,
         );
+      } else {
+        this.persist(loaded);
       }
       return { archived: archivedIds.length, ids: archivedIds };
     });
@@ -1271,36 +1289,46 @@ export class MarkdownStore implements Store {
       : { state: "present", content };
   }
 
-  private publishArchiveOrRollback(
+  private restoreArchive(point: ArchiveRestorePoint, path: string): void {
+    if (point.state === "present") {
+      atomicWrite(path, point.content);
+    } else {
+      atomicRemove(path);
+    }
+  }
+
+  private publishArchiveThenBacklog(
     path: string,
     content: string,
+    restorePoint: ArchiveRestorePoint,
     loaded: LoadedBacklogDoc,
   ): void {
+    atomicWrite(path, content);
     try {
-      atomicWrite(path, content);
-    } catch (archiveError) {
+      this.persist(loaded);
+    } catch (backlogError) {
       try {
-        atomicWrite(this.path, loaded.source ?? "");
+        this.restoreArchive(restorePoint, path);
       } catch (rollbackError) {
-        const archiveMessage =
-          archiveError instanceof Error
-            ? archiveError.message
-            : String(archiveError);
+        const backlogMessage =
+          backlogError instanceof Error
+            ? backlogError.message
+            : String(backlogError);
         const rollbackMessage =
           rollbackError instanceof Error
             ? rollbackError.message
             : String(rollbackError);
         throw new AxiError(
-          "Archive publication and backlog rollback both failed",
+          "Backlog publication and archive rollback both failed",
           "CONFLICT",
           [
-            `Archive publication failed: ${archiveMessage}`,
-            `Backlog rollback failed: ${rollbackMessage}`,
+            `Backlog publication failed: ${backlogMessage}`,
+            `Archive rollback failed: ${rollbackMessage}`,
             "Inspect both files before retrying",
           ],
         );
       }
-      throw archiveError;
+      throw backlogError;
     }
   }
 

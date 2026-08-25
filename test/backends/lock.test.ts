@@ -8,6 +8,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  atomicRemove,
   atomicWrite,
   isLocked,
   readFileSafe,
@@ -42,6 +44,16 @@ describe("lock + atomic write", () => {
     expect(readFileSync(path, "utf8")).toBe("hello world");
     const tmps = readdirSync(dir).filter((f) => f.includes(".publish-"));
     expect(tmps).toHaveLength(0);
+  });
+
+  it("atomicRemove removes through a generation quarantine", async () => {
+    const path = join(dir, "remove.md");
+    writeFileSync(path, "remove me", "utf8");
+    await withLock(path, () => atomicRemove(path));
+    expect(existsSync(path)).toBe(false);
+    expect(readdirSync(dir).some((name) => name.includes(".remove-"))).toBe(
+      false,
+    );
   });
 
   it("withLock runs the function and releases the lock", async () => {
@@ -410,6 +422,28 @@ describe("lock + atomic write", () => {
       );
     });
     expect(existsSync(b)).toBe(false);
+  });
+
+  it("stops all member heartbeats after lock-set revocation", async () => {
+    const a = join(dir, "heartbeat-a.md");
+    const b = join(dir, "heartbeat-b.md");
+    await withLocks(
+      [a, b],
+      async () => {
+        const heartbeat = join(
+          `${b}.lock`,
+          readdirSync(`${b}.lock`).find((name) =>
+            name.startsWith("heartbeat-"),
+          )!,
+        );
+        renameSync(`${a}.lock`, `${a}.lock.reclaim-test`);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const stoppedAt = statSync(heartbeat).mtimeMs;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(statSync(heartbeat).mtimeMs).toBe(stoppedAt);
+      },
+      { staleMs: 50 },
+    );
   });
 
   it("serializes different backlogs that share an archive", async () => {
