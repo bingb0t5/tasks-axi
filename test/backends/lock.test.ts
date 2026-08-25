@@ -206,17 +206,21 @@ describe("lock + atomic write", () => {
 
   it("cannot join a successor during private lease initialization", async () => {
     const path = join(dir, "initialization.md");
+    const resumePath = join(dir, "resume-initialization");
     const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
     const script = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
       const rename = fs.renameSync;
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
       let paused = false;
       fs.renameSync = (...args) => {
         if (!paused && String(args[0]).includes(".lock.acquire-") && String(args[1]).endsWith(".lock")) {
           paused = true;
           console.log("lease-prepared");
-          process.kill(process.pid, "SIGSTOP");
+          while (!fs.existsSync(${JSON.stringify(resumePath)})) {
+            Atomics.wait(sleeper, 0, 0, 5);
+          }
         }
         return rename(...args);
       };
@@ -253,7 +257,7 @@ describe("lock + atomic write", () => {
       path,
       async () => {
         atomicWrite(path, "successor publication");
-        child.kill("SIGCONT");
+        writeFileSync(resumePath, "resume", "utf8");
         const [code] = (await once(child, "exit")) as [number | null];
         expect(code).not.toBe(0);
       },
@@ -264,17 +268,21 @@ describe("lock + atomic write", () => {
 
   it("prevents a reclaimed owner from publishing after it resumes", async () => {
     const path = join(dir, "fenced.md");
+    const resumePath = join(dir, "resume-publication");
     const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
     const script = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
       const touch = fs.utimesSync;
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
       let touches = 0;
       fs.utimesSync = (...args) => {
         touch(...args);
         if (String(args[0]).includes("/heartbeat-") && ++touches === 2) {
           console.log("publication-verified");
-          process.kill(process.pid, "SIGSTOP");
+          while (!fs.existsSync(${JSON.stringify(resumePath)})) {
+            Atomics.wait(sleeper, 0, 0, 5);
+          }
         }
       };
       syncBuiltinESMExports();
@@ -312,7 +320,7 @@ describe("lock + atomic write", () => {
       () => atomicWrite(path, "successor publication"),
       { staleMs: 50, timeoutMs: 500 },
     );
-    child.kill("SIGCONT");
+    writeFileSync(resumePath, "resume", "utf8");
     const [code] = (await once(child, "exit")) as [number | null];
 
     expect(code).not.toBe(0);
