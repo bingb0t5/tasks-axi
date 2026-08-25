@@ -105,7 +105,9 @@ function readManifest(lockPath: string, token: string): string[] | undefined {
 
 function currentOwnerToken(lockPath: string): string | undefined {
   try {
-    const owner = readdirSync(lockPath).find((name) => name.startsWith("owner-"));
+    const owner = readdirSync(lockPath).find((name) =>
+      name.startsWith("owner-"),
+    );
     return owner?.slice("owner-".length);
   } catch (error) {
     if (errno(error) === "ENOENT" || errno(error) === "ENOTDIR") {
@@ -281,7 +283,9 @@ function createLease(
   } catch (error) {
     try {
       rmSync(candidate, { recursive: true, force: true });
-    } catch {}
+    } catch {
+      // The original acquisition error remains authoritative.
+    }
     const code = errno(error);
     if (
       code !== "EEXIST" &&
@@ -344,11 +348,9 @@ export function assertLockOwned(path: string): void {
 
 function lockedError(lockPath: string, staleMs: number): AxiError {
   if (isStale(lockPath, staleMs)) {
-    return new AxiError(
-      `backlog lock lease is stale: ${lockPath}`,
-      "LOCKED",
-      ["Retry so tasks-axi can reclaim the expired lease"],
-    );
+    return new AxiError(`backlog lock lease is stale: ${lockPath}`, "LOCKED", [
+      "Retry so tasks-axi can reclaim the expired lease",
+    ]);
   }
   return new AxiError(
     "backlog is locked by another tasks-axi process",

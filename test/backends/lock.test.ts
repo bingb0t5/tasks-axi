@@ -131,19 +131,16 @@ describe("lock + atomic write", () => {
     await withLock(path, () => {
       renameSync(lockPath, expiredPath);
       mkdirSync(lockPath);
-      writeFileSync(
-        join(lockPath, "owner-successor-owner"),
-        "successor-owner",
-      );
+      writeFileSync(join(lockPath, "owner-successor-owner"), "successor-owner");
       writeFileSync(
         join(lockPath, "heartbeat-successor-owner"),
         "successor-owner",
       );
     });
 
-    expect(
-      readFileSync(join(lockPath, "owner-successor-owner"), "utf8"),
-    ).toBe("successor-owner");
+    expect(readFileSync(join(lockPath, "owner-successor-owner"), "utf8")).toBe(
+      "successor-owner",
+    );
     rmSync(expiredPath, { recursive: true, force: true });
     rmSync(lockPath, { recursive: true, force: true });
   });
@@ -181,7 +178,8 @@ describe("lock + atomic write", () => {
 
   it("reclaims a lease after its owner is killed", async () => {
     const path = join(dir, "killed.md");
-    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
+    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url)
+      .href;
     const script = `
       const { withLock } = await import(${JSON.stringify(moduleUrl)});
       await withLock(${JSON.stringify(path)}, async () => {
@@ -199,7 +197,10 @@ describe("lock + atomic write", () => {
       output += chunk.toString();
     });
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("child did not acquire lease")), 2_000);
+      const timer = setTimeout(
+        () => reject(new Error("child did not acquire lease")),
+        2_000,
+      );
       child.stdout.on("data", () => {
         if (output.includes("lease-ready")) {
           clearTimeout(timer);
@@ -219,7 +220,8 @@ describe("lock + atomic write", () => {
   it("cannot join a successor during private lease initialization", async () => {
     const path = join(dir, "initialization.md");
     const resumePath = join(dir, "resume-initialization");
-    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
+    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url)
+      .href;
     const script = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
@@ -282,7 +284,8 @@ describe("lock + atomic write", () => {
     const path = join(dir, "fenced.md");
     const resumePath = join(dir, "resume-publication");
     const entryPath = join(dir, "resume-successor-entry");
-    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
+    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url)
+      .href;
     const script = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";

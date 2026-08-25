@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { addCommand, showCommand, updateCommand } from "../../src/commands/crud.js";
+import {
+  addCommand,
+  showCommand,
+  updateCommand,
+} from "../../src/commands/crud.js";
 import { readyCommand } from "../../src/commands/state.js";
 import { makeBacklog } from "../helpers.js";
 
@@ -43,7 +47,12 @@ describe("conditional task mutations", () => {
       );
       const output = await showCommand(["json-version-q1", "--json"], b.ctx);
       const parsed = JSON.parse(output) as {
-        task: { body: string; version: string; updated: unknown; meta: unknown };
+        task: {
+          body: string;
+          version: string;
+          updated: unknown;
+          meta: unknown;
+        };
         version: string;
       };
       expect(parsed.task.body).toHaveLength(800);
@@ -59,7 +68,9 @@ describe("conditional task mutations", () => {
   it("updates content and hold in one conditional publication", async () => {
     const b = makeBacklog();
     try {
-      const before = versionOf(await showCommand(["cert-cleanup", "--json"], b.ctx));
+      const before = versionOf(
+        await showCommand(["cert-cleanup", "--json"], b.ctx),
+      );
       const output = await updateCommand(
         [
           "cert-cleanup",
@@ -78,7 +89,10 @@ describe("conditional task mutations", () => {
       expect(JSON.parse(output)).toMatchObject({
         ok: true,
         changed: ["body", "hold"],
-        task: { body: "downgraded", hold: { reason: "verification failed", kind: "external" } },
+        task: {
+          body: "downgraded",
+          hold: { reason: "verification failed", kind: "external" },
+        },
       });
       expect((await b.store.get("cert-cleanup"))?.hold?.reason).toBe(
         "verification failed",
@@ -91,7 +105,9 @@ describe("conditional task mutations", () => {
   it("refuses a stale version without writing and preserves a competing hold", async () => {
     const b = makeBacklog();
     try {
-      const before = versionOf(await showCommand(["cert-cleanup", "--json"], b.ctx));
+      const before = versionOf(
+        await showCommand(["cert-cleanup", "--json"], b.ctx),
+      );
       await b.store.update("cert-cleanup", {
         hold: { reason: "captain replacement", kind: "captain" },
       });
@@ -115,7 +131,9 @@ describe("conditional task mutations", () => {
   it("changes when each persisted task field or section changes", async () => {
     const b = makeBacklog();
     try {
-      let previous = versionOf(await showCommand(["cert-cleanup", "--json"], b.ctx));
+      let previous = versionOf(
+        await showCommand(["cert-cleanup", "--json"], b.ctx),
+      );
       const assertChanged = async (mutation: () => Promise<unknown>) => {
         await mutation();
         const current = (await b.store.getSnapshot("cert-cleanup"))?.version;
@@ -123,11 +141,21 @@ describe("conditional task mutations", () => {
         expect(current).not.toBe(previous);
         previous = current as string;
       };
-      await assertChanged(() => b.store.update("cert-cleanup", { title: "new title" }));
-      await assertChanged(() => b.store.update("cert-cleanup", { body: "new body" }));
-      await assertChanged(() => b.store.update("cert-cleanup", { repo: "new-repo" }));
-      await assertChanged(() => b.store.update("cert-cleanup", { kind: "ship" }));
-      await assertChanged(() => b.store.update("cert-cleanup", { priority: 3 }));
+      await assertChanged(() =>
+        b.store.update("cert-cleanup", { title: "new title" }),
+      );
+      await assertChanged(() =>
+        b.store.update("cert-cleanup", { body: "new body" }),
+      );
+      await assertChanged(() =>
+        b.store.update("cert-cleanup", { repo: "new-repo" }),
+      );
+      await assertChanged(() =>
+        b.store.update("cert-cleanup", { kind: "ship" }),
+      );
+      await assertChanged(() =>
+        b.store.update("cert-cleanup", { priority: 3 }),
+      );
       await assertChanged(() =>
         b.store.update("cert-cleanup", {
           addLinks: [{ kind: "doc", url: "https://example.com/notes" }],
@@ -139,9 +167,14 @@ describe("conditional task mutations", () => {
         }),
       );
       await assertChanged(() =>
-        b.store.addDep("cert-cleanup", { type: "blocked-by", id: "owns-widget-h7" }),
+        b.store.addDep("cert-cleanup", {
+          type: "blocked-by",
+          id: "owns-widget-h7",
+        }),
       );
-      await assertChanged(() => b.store.transition("cert-cleanup", "in_flight"));
+      await assertChanged(() =>
+        b.store.transition("cert-cleanup", "in_flight"),
+      );
     } finally {
       b.cleanup();
     }
@@ -150,9 +183,13 @@ describe("conditional task mutations", () => {
   it("does not change an unrelated task version", async () => {
     const b = makeBacklog();
     try {
-      const before = versionOf(await showCommand(["cert-cleanup", "--json"], b.ctx));
+      const before = versionOf(
+        await showCommand(["cert-cleanup", "--json"], b.ctx),
+      );
       await updateCommand(["owns-widget-h7", "--body", "unrelated"], b.ctx);
-      const after = versionOf(await showCommand(["cert-cleanup", "--json"], b.ctx));
+      const after = versionOf(
+        await showCommand(["cert-cleanup", "--json"], b.ctx),
+      );
       expect(after).toBe(before);
     } finally {
       b.cleanup();

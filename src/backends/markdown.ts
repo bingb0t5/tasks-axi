@@ -91,12 +91,6 @@ function today(): string {
   return `${d.getFullYear()}-${month}-${day}`;
 }
 
-function errno(error: unknown): string {
-  return error && typeof error === "object" && "code" in error
-    ? String((error as NodeJS.ErrnoException).code)
-    : "UNKNOWN";
-}
-
 function normalizeTitle(title: string): string {
   if (/[\r\n]/.test(title)) {
     throw new AxiError("Task title must be a single line", "VALIDATION_ERROR");
@@ -427,7 +421,11 @@ export class MarkdownStore implements Store {
     if (!found) return null;
     return {
       task: found.entry.task,
-      version: taskVersion(found.section.state, found.entry.raw, found.entry.task),
+      version: taskVersion(
+        found.section.state,
+        found.entry.raw,
+        found.entry.task,
+      ),
       items: this.allTasks(doc),
     };
   }
@@ -661,7 +659,9 @@ export class MarkdownStore implements Store {
         throw new AxiError(
           `Task "${id}" changed; conditional update refused`,
           "CONFLICT",
-          [`Read \`tasks-axi show ${id} --json\`, then retry with the new version`],
+          [
+            `Read \`tasks-axi show ${id} --json\`, then retry with the new version`,
+          ],
         );
       }
       if (
@@ -1332,10 +1332,7 @@ export class MarkdownStore implements Store {
     }
   }
 
-  private appendArchive(
-    point: ArchiveRestorePoint,
-    lines: string[],
-  ): string {
+  private appendArchive(point: ArchiveRestorePoint, lines: string[]): string {
     return this.appendArchiveBlock(point, lines);
   }
 

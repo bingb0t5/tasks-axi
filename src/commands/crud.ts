@@ -185,9 +185,7 @@ function parseListStateFlag(raw: string | undefined): ListState | undefined {
   );
 }
 
-function parseHoldFlags(
-  args: string[],
-): { hold?: Hold; supplied: boolean } {
+function parseHoldFlags(args: string[]): { hold?: Hold; supplied: boolean } {
   const reason = requireSafeTagFlagValue(
     "--hold-reason",
     takeFlag(args, "--hold-reason"),
@@ -200,7 +198,8 @@ function parseHoldFlags(
     "--hold-until",
     takeFlag(args, "--hold-until"),
   );
-  const supplied = reason !== undefined || kind !== undefined || until !== undefined;
+  const supplied =
+    reason !== undefined || kind !== undefined || until !== undefined;
   if (!supplied) return { supplied: false };
   if (reason === undefined) {
     throw new AxiError(
@@ -536,12 +535,7 @@ export async function showCommand(
         ok: true,
         action: "show",
         version: snapshot.version,
-        task: taskToJson(
-          snapshot.task,
-          snapshot.items,
-          snapshot.version,
-          true,
-        ),
+        task: taskToJson(snapshot.task, snapshot.items, snapshot.version, true),
       },
       null,
       2,
@@ -640,7 +634,9 @@ export async function updateCommand(
   if (clearHold) patch.hold = null;
   if (ifVersion !== undefined) patch.expectedVersion = ifVersion;
 
-  if (Object.keys(patch).filter((key) => key !== "expectedVersion").length === 0) {
+  if (
+    Object.keys(patch).filter((key) => key !== "expectedVersion").length === 0
+  ) {
     throw new AxiError("Nothing to update", "VALIDATION_ERROR", [
       "Pass a field, e.g. --title, --body, --body-file, --repo, or --kind",
     ]);
