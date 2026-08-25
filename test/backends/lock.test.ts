@@ -40,7 +40,7 @@ describe("lock + atomic write", () => {
     const path = join(dir, "out.md");
     await withLock(path, () => atomicWrite(path, "hello world"));
     expect(readFileSync(path, "utf8")).toBe("hello world");
-    const tmps = readdirSync(dir).filter((f) => f.includes(".tmp-"));
+    const tmps = readdirSync(dir).filter((f) => f.includes(".publish-"));
     expect(tmps).toHaveLength(0);
   });
 

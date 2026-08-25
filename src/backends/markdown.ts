@@ -73,9 +73,9 @@ interface LoadedBacklogDoc {
   source: string | undefined;
 }
 
-interface ArchiveRestorePoint {
-  content: string | undefined;
-}
+type ArchiveRestorePoint =
+  | { state: "absent" }
+  | { state: "present"; content: string };
 
 function today(): string {
   // Local date (firstmate's dates are local, e.g. "2026-06-22"), not UTC.
@@ -786,22 +786,25 @@ export class MarkdownStore implements Store {
       task.links = deriveLinks(task.title);
       task.updated = this.now();
       found.entry.dirty = true;
-      let archiveRestorePoint: ArchiveRestorePoint | undefined;
+      let archivePublication: string | undefined;
       if (archivedTask) {
         this.assertUnchanged(loaded);
-        archiveRestorePoint = this.captureArchiveRestorePoint(
+        const archiveRestorePoint = this.captureArchiveRestorePoint(
           this.noteArchivePath,
         );
-        this.appendNoteArchive(renderTaskLines(archivedTask));
+        archivePublication = this.appendNoteArchive(
+          archiveRestorePoint,
+          renderTaskLines(archivedTask),
+        );
         markChanged("archive");
       }
-      try {
-        this.persist(loaded);
-      } catch (error) {
-        if (archiveRestorePoint) {
-          this.restoreArchive(archiveRestorePoint, this.noteArchivePath);
-        }
-        throw error;
+      this.persist(loaded);
+      if (archivePublication !== undefined) {
+        this.publishArchiveOrRollback(
+          this.noteArchivePath,
+          archivePublication,
+          loaded,
+        );
       }
       const published = this.load();
       const publishedEntry = this.findEntry(published, id);
@@ -1238,17 +1241,22 @@ export class MarkdownStore implements Store {
         section.entries.splice(index, 1);
       }
 
-      let archiveRestorePoint: ArchiveRestorePoint | undefined;
+      let archivePublication: string | undefined;
       if (options.archive) {
         this.assertUnchanged(loaded);
-        archiveRestorePoint = this.captureArchiveRestorePoint();
-        this.appendArchive(archivedLines);
+        const archiveRestorePoint = this.captureArchiveRestorePoint();
+        archivePublication = this.appendArchive(
+          archiveRestorePoint,
+          archivedLines,
+        );
       }
-      try {
-        this.persist(loaded);
-      } catch (error) {
-        if (archiveRestorePoint) this.restoreArchive(archiveRestorePoint);
-        throw error;
+      this.persist(loaded);
+      if (archivePublication !== undefined) {
+        this.publishArchiveOrRollback(
+          this.archivePath,
+          archivePublication,
+          loaded,
+        );
       }
       return { archived: archivedIds.length, ids: archivedIds };
     });
@@ -1257,28 +1265,67 @@ export class MarkdownStore implements Store {
   private captureArchiveRestorePoint(
     path: string = this.archivePath,
   ): ArchiveRestorePoint {
-    return { content: readFileSafe(path) };
+    const content = readFileSafe(path);
+    return content === undefined
+      ? { state: "absent" }
+      : { state: "present", content };
   }
 
-  private restoreArchive(
-    point: ArchiveRestorePoint,
-    path: string = this.archivePath,
+  private publishArchiveOrRollback(
+    path: string,
+    content: string,
+    loaded: LoadedBacklogDoc,
   ): void {
-    atomicWrite(path, point.content ?? "");
+    try {
+      atomicWrite(path, content);
+    } catch (archiveError) {
+      try {
+        atomicWrite(this.path, loaded.source ?? "");
+      } catch (rollbackError) {
+        const archiveMessage =
+          archiveError instanceof Error
+            ? archiveError.message
+            : String(archiveError);
+        const rollbackMessage =
+          rollbackError instanceof Error
+            ? rollbackError.message
+            : String(rollbackError);
+        throw new AxiError(
+          "Archive publication and backlog rollback both failed",
+          "CONFLICT",
+          [
+            `Archive publication failed: ${archiveMessage}`,
+            `Backlog rollback failed: ${rollbackMessage}`,
+            "Inspect both files before retrying",
+          ],
+        );
+      }
+      throw archiveError;
+    }
   }
 
-  private appendArchive(lines: string[]): void {
-    this.appendArchiveBlock(this.archivePath, lines);
+  private appendArchive(
+    point: ArchiveRestorePoint,
+    lines: string[],
+  ): string {
+    return this.appendArchiveBlock(point, lines);
   }
 
-  private appendNoteArchive(lines: string[]): void {
-    this.appendArchiveBlock(this.noteArchivePath, lines);
+  private appendNoteArchive(
+    point: ArchiveRestorePoint,
+    lines: string[],
+  ): string {
+    return this.appendArchiveBlock(point, lines);
   }
 
-  private appendArchiveBlock(path: string, lines: string[]): void {
+  private appendArchiveBlock(
+    point: ArchiveRestorePoint,
+    lines: string[],
+  ): string {
     const stamp = this.now();
     const block = `\n## Archived ${stamp}\n${lines.join("\n")}\n`;
-    atomicWrite(path, `${readFileSafe(path) ?? ""}${block}`);
+    const content = point.state === "present" ? point.content : "";
+    return `${content}${block}`;
   }
 
   async render(): Promise<number> {
