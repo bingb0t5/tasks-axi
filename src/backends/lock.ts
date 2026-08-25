@@ -285,20 +285,6 @@ export function atomicWrite(path: string, content: string): void {
   }
 }
 
-export function atomicRemove(path: string): void {
-  const { lockPath, token } = ownedLock(path);
-  const now = new Date();
-  utimesSync(heartbeatPath(lockPath, token), now, now);
-  const removed = `${lockPath}/remove-${token}-${process.pid}-${randomNonce()}`;
-  try {
-    renameSync(path, removed);
-  } catch (error) {
-    if (errno(error) === "ENOENT") return;
-    throw error;
-  }
-  unlinkSync(removed);
-}
-
 async function acquireLock(
   targetPath: string,
   options: LockOptions = {},

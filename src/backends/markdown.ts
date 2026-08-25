@@ -34,13 +34,7 @@ import type {
   Store,
   TaskSnapshot,
 } from "../store.js";
-import {
-  atomicRemove,
-  atomicWrite,
-  readFileSafe,
-  withLock,
-  withLocks,
-} from "./lock.js";
+import { atomicWrite, readFileSafe, withLock, withLocks } from "./lock.js";
 import { taskVersion } from "../task-version.js";
 import {
   type BacklogDoc,
@@ -1270,11 +1264,7 @@ export class MarkdownStore implements Store {
     point: ArchiveRestorePoint,
     path: string = this.archivePath,
   ): void {
-    if (point.content === undefined) {
-      atomicRemove(path);
-    } else {
-      atomicWrite(path, point.content);
-    }
+    atomicWrite(path, point.content ?? "");
   }
 
   private appendArchive(lines: string[]): void {

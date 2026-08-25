@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isLocked } from "../../src/backends/lock.js";
@@ -476,7 +476,6 @@ describe("MarkdownStore", () => {
           message: expect.stringContaining("changed on disk"),
         });
         expect(b.noteArchive()).toBe("");
-        expect(existsSync(join(b.dir, "note-archive.md"))).toBe(false);
         expect(b.read()).toContain("old note");
       } finally {
         b.cleanup();
@@ -1394,7 +1393,6 @@ describe("MarkdownStore", () => {
           message: expect.stringContaining("changed on disk"),
         });
         expect(b.archive()).toBe("");
-        expect(existsSync(join(b.dir, "done-archive.md"))).toBe(false);
         expect(b.read()).toContain("- [x] multi-line-w8");
       } finally {
         b.cleanup();
