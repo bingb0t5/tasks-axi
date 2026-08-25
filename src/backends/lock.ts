@@ -32,7 +32,12 @@ export interface LockHandle {
   token: string;
 }
 
-const heldLocks = new AsyncLocalStorage<Map<string, string>>();
+interface LockSet {
+  paths: string[];
+  token: string;
+}
+
+const heldLocks = new AsyncLocalStorage<Map<string, LockSet>>();
 
 export interface LockOptions {
   timeoutMs?: number;
@@ -67,6 +72,34 @@ function heartbeatPath(lockPath: string, token: string): string {
 
 function ownerPath(lockPath: string, token: string): string {
   return `${lockPath}/owner-${token}`;
+}
+
+function manifestPath(lockPath: string, token: string): string {
+  return `${lockPath}/manifest-${token}`;
+}
+
+function canonicalManifest(paths: string[]): string {
+  return JSON.stringify([...paths].sort((a, b) => a.localeCompare(b)));
+}
+
+function readManifest(lockPath: string, token: string): string[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(
+      readFileSync(manifestPath(lockPath, token), "utf8"),
+    );
+    if (
+      !Array.isArray(parsed) ||
+      parsed.some((path) => typeof path !== "string")
+    ) {
+      return undefined;
+    }
+    return [...parsed].sort((a, b) => a.localeCompare(b));
+  } catch (error) {
+    if (errno(error) === "ENOENT" || error instanceof SyntaxError) {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 function currentOwnerToken(lockPath: string): string | undefined {
@@ -128,17 +161,38 @@ function removePublicationTemps(targetPath: string, token: string): void {
   }
 }
 
+function drainGeneration(paths: string[], token: string): void {
+  for (const path of paths) removePublicationTemps(path, token);
+}
+
+function drainOrphanQuarantines(targetPath: string): void {
+  const directory = dirname(targetPath);
+  const prefix = `${basename(targetPath)}.lock.reclaim-`;
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch (error) {
+    if (errno(error) === "ENOENT") return;
+    throw error;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const quarantine = join(directory, name);
+    const token = currentOwnerToken(quarantine);
+    if (token !== undefined) {
+      const manifest = readManifest(quarantine, token) ?? [resolve(targetPath)];
+      drainGeneration(manifest, token);
+    }
+    rmSync(quarantine, { recursive: true, force: true });
+  }
+}
+
 function reclaimStale(
   targetPath: string,
   lockPath: string,
   staleMs: number,
 ): boolean {
   if (!isStale(lockPath, staleMs)) return false;
-  const observedToken = currentOwnerToken(lockPath);
-  if (observedToken !== undefined) {
-    removePublicationTemps(targetPath, observedToken);
-    if (!isStale(lockPath, staleMs)) return false;
-  }
   const quarantine = `${lockPath}.reclaim-${process.pid}-${randomNonce()}`;
   try {
     renameSync(lockPath, quarantine);
@@ -149,24 +203,14 @@ function reclaimStale(
     if (errno(error) === "EEXIST" || errno(error) === "EPERM") return false;
     throw error;
   }
-  if (!isStale(quarantine, staleMs)) {
-    try {
-      renameSync(quarantine, lockPath);
-    } catch (error) {
-      if (errno(error) !== "EEXIST" && errno(error) !== "ENOENT") throw error;
-    }
-    return false;
-  }
   const quarantinedToken = currentOwnerToken(quarantine);
   if (quarantinedToken !== undefined) {
-    removePublicationTemps(targetPath, quarantinedToken);
+    const manifest = readManifest(quarantine, quarantinedToken) ?? [
+      resolve(targetPath),
+    ];
+    drainGeneration(manifest, quarantinedToken);
   }
-  try {
-    rmSync(quarantine, { recursive: true, force: true });
-  } catch {
-    // The lease has already been removed from the authoritative path. The
-    // quarantine is harmless and can be cleaned up by the next acquisition.
-  }
+  rmSync(quarantine, { recursive: true, force: true });
   return true;
 }
 
@@ -183,6 +227,7 @@ async function releaseLock(
   for (const path of [
     heartbeatPath(lockPath, token),
     ownerPath(lockPath, token),
+    manifestPath(lockPath, token),
   ]) {
     try {
       unlinkSync(path);
@@ -201,12 +246,18 @@ function createLease(
   targetPath: string,
   lockPath: string,
   staleMs: number,
+  lockSet: LockSet,
 ): LockHandle | undefined {
-  const token = lockToken();
+  const { token } = lockSet;
   const candidate = `${lockPath}.acquire-${process.pid}-${token}`;
   mkdirSync(candidate);
   writeFileSync(ownerPath(candidate, token), token, "utf8");
   writeFileSync(heartbeatPath(candidate, token), token, "utf8");
+  writeFileSync(
+    manifestPath(candidate, token),
+    canonicalManifest(lockSet.paths),
+    "utf8",
+  );
   try {
     renameSync(candidate, lockPath);
   } catch (error) {
@@ -247,18 +298,28 @@ function createLease(
 }
 
 function ownedLock(path: string): { lockPath: string; token: string } {
-  const token = heldLocks.getStore()?.get(resolve(path));
-  if (token === undefined) {
+  const resolvedPath = resolve(path);
+  const lockSet = heldLocks.getStore()?.get(resolvedPath);
+  if (lockSet === undefined) {
     throw new AxiError("backlog lock ownership is required", "LOCKED", [
       "Run the mutation under the shared tasks-axi lease",
     ]);
   }
-  const lockPath = `${path}.lock`;
-  if (!sameOwner(lockPath, token)) {
-    throw new AxiError("backlog lock ownership was lost", "LOCKED", [
-      "Retry the mutation against the latest backlog",
-    ]);
+  const { token } = lockSet;
+  const expectedManifest = canonicalManifest(lockSet.paths);
+  for (const member of lockSet.paths) {
+    const memberLockPath = `${member}.lock`;
+    if (
+      !sameOwner(memberLockPath, token) ||
+      canonicalManifest(readManifest(memberLockPath, token) ?? []) !==
+        expectedManifest
+    ) {
+      throw new AxiError("backlog lock ownership was lost", "LOCKED", [
+        "Retry the mutation against the latest backlog",
+      ]);
+    }
   }
+  const lockPath = `${path}.lock`;
   return { lockPath, token };
 }
 
@@ -315,8 +376,24 @@ export function atomicWrite(path: string, content: string): void {
   } catch (error) {
     try {
       unlinkSync(tmp);
-    } catch {
-      // best effort cleanup
+    } catch (cleanupError) {
+      if (errno(cleanupError) !== "ENOENT") {
+        const publicationMessage =
+          error instanceof Error ? error.message : String(error);
+        const cleanupMessage =
+          cleanupError instanceof Error
+            ? cleanupError.message
+            : String(cleanupError);
+        throw new AxiError(
+          "Publication failed and generation cleanup failed",
+          "CONFLICT",
+          [
+            `Publication failed: ${publicationMessage}`,
+            `Generation cleanup failed: ${cleanupMessage}`,
+            "Inspect the target and generation artifact before retrying",
+          ],
+        );
+      }
     }
     throw error;
   }
@@ -324,6 +401,7 @@ export function atomicWrite(path: string, content: string): void {
 
 async function acquireLock(
   targetPath: string,
+  lockSet: LockSet,
   options: LockOptions = {},
 ): Promise<LockHandle> {
   const lockPath = `${targetPath}.lock`;
@@ -334,7 +412,8 @@ async function acquireLock(
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
-    const handle = createLease(targetPath, lockPath, staleMs);
+    drainOrphanQuarantines(targetPath);
+    const handle = createLease(targetPath, lockPath, staleMs, lockSet);
     if (handle) return handle;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
@@ -350,10 +429,12 @@ export async function withLock<T>(
   fn: () => Promise<T> | T,
   options?: LockOptions,
 ): Promise<T> {
-  const handle = await acquireLock(path, options);
+  const resolvedPath = resolve(path);
+  const lockSet = { paths: [resolvedPath], token: lockToken() };
+  const handle = await acquireLock(path, lockSet, options);
   try {
     const locks = new Map(heldLocks.getStore());
-    locks.set(handle.path, handle.token);
+    locks.set(handle.path, lockSet);
     return await heldLocks.run(locks, fn);
   } finally {
     await handle.release();
@@ -370,11 +451,17 @@ export async function withLocks<T>(
   const ordered = [...byResolved.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, path]) => path);
+  const lockSet = {
+    paths: ordered.map((path) => resolve(path)),
+    token: lockToken(),
+  };
   const handles: LockHandle[] = [];
   try {
-    for (const path of ordered) handles.push(await acquireLock(path, options));
+    for (const path of ordered) {
+      handles.push(await acquireLock(path, lockSet, options));
+    }
     const locks = new Map(heldLocks.getStore());
-    for (const handle of handles) locks.set(handle.path, handle.token);
+    for (const handle of handles) locks.set(handle.path, lockSet);
     return await heldLocks.run(locks, fn);
   } finally {
     for (const handle of handles.reverse()) await handle.release();

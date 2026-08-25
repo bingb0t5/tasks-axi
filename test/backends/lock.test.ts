@@ -269,7 +269,7 @@ describe("lock + atomic write", () => {
   it("prevents a reclaimed owner from publishing after it resumes", async () => {
     const path = join(dir, "fenced.md");
     const resumePath = join(dir, "resume-publication");
-    const cleanupPath = join(dir, "resume-reclaim-cleanup");
+    const entryPath = join(dir, "resume-successor-entry");
     const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
     const script = `
       import fs from "node:fs";
@@ -328,15 +328,15 @@ describe("lock + atomic write", () => {
     const successorScript = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
-      const rename = fs.renameSync;
+      const unlink = fs.unlinkSync;
       const sleeper = new Int32Array(new SharedArrayBuffer(4));
       let paused = false;
-      fs.renameSync = (...args) => {
-        const result = rename(...args);
-        if (!paused && String(args[1]).includes(".lock.reclaim-")) {
+      fs.unlinkSync = (...args) => {
+        const result = unlink(...args);
+        if (!paused && String(args[0]).includes(".publish-")) {
           paused = true;
-          console.log("lease-quarantined");
-          while (!fs.existsSync(${JSON.stringify(cleanupPath)})) {
+          console.log("generation-drained");
+          while (!fs.existsSync(${JSON.stringify(entryPath)})) {
             Atomics.wait(sleeper, 0, 0, 5);
           }
         }
@@ -359,11 +359,11 @@ describe("lock + atomic write", () => {
     });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(
-        () => reject(new Error("successor did not quarantine stale lease")),
+        () => reject(new Error("successor did not drain stale generation")),
         2_000,
       );
       successor.stdout.on("data", () => {
-        if (successorOutput.includes("lease-quarantined")) {
+        if (successorOutput.includes("generation-drained")) {
           clearTimeout(timer);
           resolve();
         }
@@ -373,7 +373,7 @@ describe("lock + atomic write", () => {
 
     writeFileSync(resumePath, "resume", "utf8");
     const [code] = (await once(child, "exit")) as [number | null];
-    writeFileSync(cleanupPath, "resume", "utf8");
+    writeFileSync(entryPath, "resume", "utf8");
     const [successorCode] = (await once(successor, "exit")) as [number | null];
 
     expect(code).not.toBe(0);
@@ -398,6 +398,18 @@ describe("lock + atomic write", () => {
     expect(maxActive).toBe(1);
     expect(isLocked(a)).toBe(false);
     expect(isLocked(b)).toBe(false);
+  });
+
+  it("requires ownership of the complete lock set", async () => {
+    const a = join(dir, "whole-set-a.md");
+    const b = join(dir, "whole-set-b.md");
+    await withLocks([a, b], async () => {
+      renameSync(`${a}.lock`, `${a}.lock.reclaim-test`);
+      expect(() => atomicWrite(b, "must not publish")).toThrow(
+        "backlog lock ownership was lost",
+      );
+    });
+    expect(existsSync(b)).toBe(false);
   });
 
   it("serializes different backlogs that share an archive", async () => {
