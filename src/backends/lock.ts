@@ -134,6 +134,11 @@ function reclaimStale(
   staleMs: number,
 ): boolean {
   if (!isStale(lockPath, staleMs)) return false;
+  const observedToken = currentOwnerToken(lockPath);
+  if (observedToken !== undefined) {
+    removePublicationTemps(targetPath, observedToken);
+    if (!isStale(lockPath, staleMs)) return false;
+  }
   const quarantine = `${lockPath}.reclaim-${process.pid}-${randomNonce()}`;
   try {
     renameSync(lockPath, quarantine);
@@ -152,8 +157,10 @@ function reclaimStale(
     }
     return false;
   }
-  const token = currentOwnerToken(quarantine);
-  if (token !== undefined) removePublicationTemps(targetPath, token);
+  const quarantinedToken = currentOwnerToken(quarantine);
+  if (quarantinedToken !== undefined) {
+    removePublicationTemps(targetPath, quarantinedToken);
+  }
   try {
     rmSync(quarantine, { recursive: true, force: true });
   } catch {

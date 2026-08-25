@@ -269,6 +269,7 @@ describe("lock + atomic write", () => {
   it("prevents a reclaimed owner from publishing after it resumes", async () => {
     const path = join(dir, "fenced.md");
     const resumePath = join(dir, "resume-publication");
+    const cleanupPath = join(dir, "resume-reclaim-cleanup");
     const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
     const script = `
       import fs from "node:fs";
@@ -324,15 +325,59 @@ describe("lock + atomic write", () => {
     });
 
     await new Promise((resolve) => setTimeout(resolve, 100));
-    await withLock(
-      path,
-      () => atomicWrite(path, "successor publication"),
-      { staleMs: 50, timeoutMs: 500 },
+    const successorScript = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const rename = fs.renameSync;
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
+      let paused = false;
+      fs.renameSync = (...args) => {
+        const result = rename(...args);
+        if (!paused && String(args[1]).includes(".lock.reclaim-")) {
+          paused = true;
+          console.log("lease-quarantined");
+          while (!fs.existsSync(${JSON.stringify(cleanupPath)})) {
+            Atomics.wait(sleeper, 0, 0, 5);
+          }
+        }
+        return result;
+      };
+      syncBuiltinESMExports();
+      const { atomicWrite, withLock } = await import(${JSON.stringify(moduleUrl)});
+      await withLock(${JSON.stringify(path)}, () => {
+        atomicWrite(${JSON.stringify(path)}, "successor publication");
+      }, { staleMs: 50, timeoutMs: 500 });
+    `;
+    const successor = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", successorScript],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] },
     );
+    let successorOutput = "";
+    successor.stdout.on("data", (chunk: Buffer) => {
+      successorOutput += chunk.toString();
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("successor did not quarantine stale lease")),
+        2_000,
+      );
+      successor.stdout.on("data", () => {
+        if (successorOutput.includes("lease-quarantined")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      successor.once("error", reject);
+    });
+
     writeFileSync(resumePath, "resume", "utf8");
     const [code] = (await once(child, "exit")) as [number | null];
+    writeFileSync(cleanupPath, "resume", "utf8");
+    const [successorCode] = (await once(successor, "exit")) as [number | null];
 
     expect(code).not.toBe(0);
+    expect(successorCode).toBe(0);
     expect(readFileSync(path, "utf8")).toBe("successor publication");
   });
 
