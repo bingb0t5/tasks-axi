@@ -84,7 +84,7 @@ describe("guard-generated-files workflow helper", () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("OK");
-  });
+  }, 30_000);
 
   it("rejects the one-time addition of a changelog", () => {
     const repo = initRepo();

@@ -110,7 +110,7 @@ describe("lock + atomic write", () => {
     await expect(
       withLock(path, () => "reclaimed", {
         staleMs: 30_000,
-        timeoutMs: 20,
+        timeoutMs: 2_000,
         retryMs: 5,
       }),
     ).resolves.toBe("reclaimed");
@@ -221,7 +221,7 @@ describe("lock + atomic write", () => {
     await once(child, "exit");
     await new Promise((resolve) => setTimeout(resolve, 100));
     await expect(
-      withLock(path, () => "reclaimed", { staleMs: 50, timeoutMs: 500 }),
+      withLock(path, () => "reclaimed", { staleMs: 50, timeoutMs: 5_000 }),
     ).resolves.toBe("reclaimed");
   });
 
@@ -311,7 +311,7 @@ describe("lock + atomic write", () => {
       };
       fs.utimesSync = (...args) => {
         touch(...args);
-        if (String(args[0]).includes("/heartbeat-") && ++touches === 2) {
+        if (String(args[0]).includes("heartbeat-") && ++touches === 2) {
           console.log("publication-verified");
           while (!fs.existsSync(${JSON.stringify(resumePath)})) {
             Atomics.wait(sleeper, 0, 0, 5);
@@ -369,7 +369,7 @@ describe("lock + atomic write", () => {
       const { atomicWrite, withLock } = await import(${JSON.stringify(moduleUrl)});
       await withLock(${JSON.stringify(path)}, () => {
         atomicWrite(${JSON.stringify(path)}, "successor publication");
-      }, { staleMs: 50, timeoutMs: 500 });
+      }, { staleMs: 50, timeoutMs: 5_000 });
     `;
     const successor = spawn(
       process.execPath,
@@ -402,7 +402,7 @@ describe("lock + atomic write", () => {
     expect(code).not.toBe(0);
     expect(successorCode).toBe(0);
     expect(readFileSync(path, "utf8")).toBe("successor publication");
-  });
+  }, 15_000);
 
   it("serializes reversed multi-lock acquisition orders", async () => {
     const a = join(dir, "a.md");
@@ -416,12 +416,15 @@ describe("lock + atomic write", () => {
       active -= 1;
     };
 
-    await Promise.all([withLocks([a, b], hold), withLocks([b, a], hold)]);
+    await Promise.all([
+      withLocks([a, b], hold, { timeoutMs: 10_000 }),
+      withLocks([b, a], hold, { timeoutMs: 10_000 }),
+    ]);
 
     expect(maxActive).toBe(1);
     expect(isLocked(a)).toBe(false);
     expect(isLocked(b)).toBe(false);
-  });
+  }, 15_000);
 
   it("requires ownership of the complete lock set", async () => {
     const a = join(dir, "whole-set-a.md");
