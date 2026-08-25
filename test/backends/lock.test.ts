@@ -204,6 +204,64 @@ describe("lock + atomic write", () => {
     ).resolves.toBe("reclaimed");
   });
 
+  it("cannot join a successor during private lease initialization", async () => {
+    const path = join(dir, "initialization.md");
+    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
+    const script = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const rename = fs.renameSync;
+      let paused = false;
+      fs.renameSync = (...args) => {
+        if (!paused && String(args[0]).includes(".lock.acquire-") && String(args[1]).endsWith(".lock")) {
+          paused = true;
+          console.log("lease-prepared");
+          process.kill(process.pid, "SIGSTOP");
+        }
+        return rename(...args);
+      };
+      syncBuiltinESMExports();
+      const { atomicWrite, withLock } = await import(${JSON.stringify(moduleUrl)});
+      await withLock(${JSON.stringify(path)}, () => {
+        atomicWrite(${JSON.stringify(path)}, "stale initializer");
+      }, { staleMs: 50, timeoutMs: 20 });
+    `;
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("child did not prepare lease")),
+        2_000,
+      );
+      child.stdout.on("data", () => {
+        if (output.includes("lease-prepared")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.once("error", reject);
+    });
+
+    await withLock(
+      path,
+      async () => {
+        atomicWrite(path, "successor publication");
+        child.kill("SIGCONT");
+        const [code] = (await once(child, "exit")) as [number | null];
+        expect(code).not.toBe(0);
+      },
+      { staleMs: 50, timeoutMs: 500 },
+    );
+    expect(readFileSync(path, "utf8")).toBe("successor publication");
+  });
+
   it("prevents a reclaimed owner from publishing after it resumes", async () => {
     const path = join(dir, "fenced.md");
     const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;

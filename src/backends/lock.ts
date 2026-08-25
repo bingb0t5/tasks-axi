@@ -165,21 +165,29 @@ function createLease(
   lockPath: string,
   staleMs: number,
 ): LockHandle | undefined {
-  try {
-    mkdirSync(lockPath);
-  } catch (error) {
-    if (errno(error) !== "EEXIST") throw error;
-    if (!reclaimStale(lockPath, staleMs)) return undefined;
-    try {
-      mkdirSync(lockPath);
-    } catch (inner) {
-      if (errno(inner) === "EEXIST") return undefined;
-      throw inner;
-    }
-  }
   const token = lockToken();
-  writeFileSync(ownerPath(lockPath, token), token, "utf8");
-  writeFileSync(heartbeatPath(lockPath, token), token, "utf8");
+  const candidate = `${lockPath}.acquire-${process.pid}-${token}`;
+  mkdirSync(candidate);
+  writeFileSync(ownerPath(candidate, token), token, "utf8");
+  writeFileSync(heartbeatPath(candidate, token), token, "utf8");
+  try {
+    renameSync(candidate, lockPath);
+  } catch (error) {
+    try {
+      rmSync(candidate, { recursive: true, force: true });
+    } catch {}
+    const code = errno(error);
+    if (
+      code !== "EEXIST" &&
+      code !== "ENOTDIR" &&
+      code !== "ENOTEMPTY" &&
+      code !== "EPERM"
+    ) {
+      throw error;
+    }
+    reclaimStale(lockPath, staleMs);
+    return undefined;
+  }
   const heartbeatEvery = Math.max(10, Math.floor(staleMs / 3));
   const timer = setInterval(() => {
     try {
@@ -218,7 +226,7 @@ function ownedLock(path: string): { lockPath: string; token: string } {
 }
 
 export function assertLockOwned(path: string): void {
-  const { lockPath } = ownedLock(path);
+  const { lockPath, token } = ownedLock(path);
   const now = new Date();
   utimesSync(heartbeatPath(lockPath, token), now, now);
 }
