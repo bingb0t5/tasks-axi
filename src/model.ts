@@ -110,6 +110,8 @@ export interface TaskInput {
 
 /** A patch for `update`. Undefined fields are left unchanged. */
 export interface TaskPatch {
+  /** Compare the freshly loaded task block before applying this patch. */
+  expectedVersion?: string;
   title?: string;
   /** Replace the body wholesale with the curated current notes. */
   body?: string;
@@ -143,6 +145,8 @@ export interface TaskUpdateResult {
   task: Task;
   /** Fields that actually changed; empty when the patch was idempotent. */
   changed: TaskUpdateChange[];
+  version: string;
+  items: Task[];
 }
 
 /** Options for a state transition. */

@@ -89,6 +89,8 @@ The common mutations are one short, low-token command:
 ```sh
 # add a task (the id is the caller-supplied join key; --mint generates one)
 tasks-axi add lavish-foo-q9 "fix summary toggle" --kind ship --repo lavish-axi --priority 2 --start
+# publish an unverified task already held (no ready-queue gap)
+tasks-axi add fm-work-q1 "verify intake" --hold-reason "verification pending" --hold-kind external
 
 # move through the workflow
 tasks-axi start firstmate-lease-adopt
@@ -108,6 +110,10 @@ tasks-axi show nm-release-validation --full
 tasks-axi update nm-release-validation --body "rewritten notes"
 tasks-axi update nm-release-validation --body-file notes.md --archive-body
 tasks-axi update nm-release-validation --title "clearer title"
+# conditional content + hold mutation; omit hold flags to preserve the current hold
+tasks-axi show nm-release-validation --json
+tasks-axi update nm-release-validation --body "verification failed" --hold-reason "verification pending" --hold-kind external --if-version <sha256>
+tasks-axi update nm-release-validation --clear-hold --if-version <sha256>
 
 # read the full notes on demand (truncated by default)
 tasks-axi show homemux-h7 --full
@@ -132,7 +138,7 @@ The reason must be single-line text without parentheses because parentheses are 
 Active holds are excluded from `ready`; a hold with `--until YYYY-MM-DD` becomes inactive on and after that date, so the task can surface as ready again if nothing else blocks it.
 Use `ready --include-held` to show dispatchable ready work and a separate `held` group with the hold reason, kind, and until date.
 Use `list --state held` or `list --fields held,hold_reason,hold_kind,hold_until` when you need to scan active hold state directly.
-Pass `--json` to any mutation for a machine-readable result object (`{ "ok": true, "action": …, "task": { … } }` or operation-specific result fields) instead of TOON, so an agent can confirm a write deterministically without a follow-up read.
+Pass `--json` to any mutation for a machine-readable result object (`{ "ok": true, "action": …, "task": { … } }` or operation-specific result fields) instead of TOON, so an agent can confirm a write deterministically without a follow-up read. `show <id> --json` is the complete, untruncated task projection and includes a deterministic 64-character `version` for that exact task block. Pass that value to `update --if-version`; the comparison and all requested content/hold changes happen under one tasks-axi lock, and a mismatch returns `CONFLICT` without writing. `--hold-reason` with optional `--hold-kind`/`--hold-until` is supported on `add` and `update`; `update --clear-hold` is mutually exclusive with hold-setting flags, while omitting hold flags preserves the current hold.
 For `mv`, a single task returns `id`, while a multi-task move returns first-occurrence-ordered, deduplicated `ids`, plus `from` and `to`.
 
 Run `tasks-axi --help` for the command list, or `tasks-axi <command> --help` for per-command usage.
@@ -202,7 +208,7 @@ To move a dependency-connected set, include every linked blocker and active depe
 The command refuses a move that would strand a dependency across the two files, while preserving intra-set `blocked-by` links and their reason strings.
 Moved tasks are re-rendered canonically, so their multi-paragraph bodies remain intact but a trailing blank separator before the next item or section is dropped.
 
-The read-modify-write window is guarded by an advisory lockfile, an atomic write (temp file + rename), and a fresh re-read on every invocation, so a hand-edit and a CLI-edit cannot clobber each other.
+The read-modify-write window is guarded by a tasks-axi-owned portable lease/heartbeat (directory `backlog.md.lock`), an atomic same-directory temp-file + rename, and a fresh re-read on every invocation, so a hand-edit and a CLI-edit cannot clobber each other. A killed owner stops heartbeats and a later tasks-axi process reclaims the lease after the bounded stale interval; PID liveness is never used as authority. Never remove a live lease manually. Archive-backed mutations publish the staged archive before the backlog; if backlog publication fails while the process remains alive, tasks-axi restores the archive to its exact prior content or absence. They are not journaled: a process crash between those publications can require manual reconciliation.
 Task state is carried by the section header, not by the bullet style: `## In flight`, `## Queued`, and `## Done` decide whether a recognized item is in flight, queued, or done.
 In flight parses both the legacy `- **id** - ...` form and firstmate's `- [ ] id - ...` checkbox form, while normalization renders both In flight and Queued items as `- [ ] id - ...` and Done items as `- [x] id - ...`.
 Untouched legacy lines are still preserved byte-for-byte; only mutated or explicitly normalized tasks are rewritten.

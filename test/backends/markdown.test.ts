@@ -1,5 +1,7 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { isLocked } from "../../src/backends/lock.js";
 import { MarkdownStore } from "../../src/backends/markdown.js";
 import { readyTasks } from "../../src/derive.js";
 import { AxiError } from "../../src/errors.js";
@@ -10,8 +12,8 @@ import {
 } from "../helpers.js";
 
 type MarkdownInternals = {
-  appendArchive(lines: string[]): void;
-  appendNoteArchive(lines: string[]): void;
+  appendArchive(point: unknown, lines: string[]): string;
+  appendNoteArchive(point: unknown, lines: string[]): string;
   persist(loaded: unknown): void;
 };
 
@@ -384,6 +386,32 @@ describe("MarkdownStore", () => {
       }
     });
 
+    it("holds the note archive lease while publishing both files", async () => {
+      const b = makeBacklog(
+        "# Backlog\n\n## Queued\n- [ ] task-q1 - title\n  old note\n\n## Done\n",
+      );
+      const noteArchivePath = join(b.dir, "shared-note-archive.md");
+      const store = new MarkdownStore({
+        path: b.path,
+        noteArchivePath,
+        now: () => "2026-07-01",
+      });
+      try {
+        const internals = store as unknown as MarkdownInternals;
+        const append = internals.appendNoteArchive.bind(store);
+        internals.appendNoteArchive = (point: unknown, lines: string[]) => {
+          expect(isLocked(noteArchivePath)).toBe(true);
+          return append(point, lines);
+        };
+        await store.update("task-q1", {
+          body: "current note",
+          archiveBody: true,
+        });
+      } finally {
+        b.cleanup();
+      }
+    });
+
     it("does not archive an unchanged body replacement", async () => {
       const b = makeBacklog(
         "# Backlog\n\n## Queued\n- [ ] task-q1 - title\n  current note\n\n## Done\n",
@@ -429,13 +457,14 @@ describe("MarkdownStore", () => {
         const originalAppendNoteArchive = internals.appendNoteArchive.bind(
           b.store,
         );
-        internals.appendNoteArchive = (lines: string[]) => {
-          originalAppendNoteArchive(lines);
+        internals.appendNoteArchive = (point: unknown, lines: string[]) => {
+          const publication = originalAppendNoteArchive(point, lines);
           writeFileSync(
             b.path,
             `${b.read()}\nmanual edit after note archive append\n`,
             "utf8",
           );
+          return publication;
         };
 
         await expect(
@@ -448,11 +477,50 @@ describe("MarkdownStore", () => {
           message: expect.stringContaining("changed on disk"),
         });
         expect(b.noteArchive()).toBe("");
+        expect(existsSync(join(b.dir, "note-archive.md"))).toBe(false);
         expect(b.read()).toContain("old note");
       } finally {
         b.cleanup();
       }
     });
+
+    it.each([
+      { label: "empty", content: "" },
+      { label: "nonempty", content: "existing archive\n" },
+    ])(
+      "preserves a present $label note archive when the backlog write fails",
+      async ({ content }) => {
+        const b = makeBacklog(
+          "# Backlog\n\n## Queued\n- [ ] task-q1 - title\n  old note\n\n## Done\n",
+        );
+        const archivePath = join(b.dir, "note-archive.md");
+        writeFileSync(archivePath, content, "utf8");
+        try {
+          const internals = b.store as unknown as MarkdownInternals;
+          const append = internals.appendNoteArchive.bind(b.store);
+          internals.appendNoteArchive = (point: unknown, lines: string[]) => {
+            const publication = append(point, lines);
+            writeFileSync(
+              b.path,
+              `${b.read()}\nmanual edit before backlog publication\n`,
+              "utf8",
+            );
+            return publication;
+          };
+
+          await expect(
+            b.store.update("task-q1", {
+              body: "current note",
+              archiveBody: true,
+            }),
+          ).rejects.toMatchObject({ code: "CONFLICT" });
+          expect(existsSync(archivePath)).toBe(true);
+          expect(b.noteArchive()).toBe(content);
+        } finally {
+          b.cleanup();
+        }
+      },
+    );
 
     it("sets repo and kind as canonical tags", async () => {
       const b = makeBacklog();
@@ -1323,18 +1391,40 @@ describe("MarkdownStore", () => {
       }
     });
 
+    it("holds the done archive lease while publishing both files", async () => {
+      const b = makeBacklog();
+      const archivePath = join(b.dir, "shared-done-archive.md");
+      const store = new MarkdownStore({
+        path: b.path,
+        archivePath,
+        now: () => "2026-07-01",
+      });
+      try {
+        const internals = store as unknown as MarkdownInternals;
+        const append = internals.appendArchive.bind(store);
+        internals.appendArchive = (point: unknown, lines: string[]) => {
+          expect(isLocked(archivePath)).toBe(true);
+          return append(point, lines);
+        };
+        await store.prune({ state: "done", keep: 2, archive: true });
+      } finally {
+        b.cleanup();
+      }
+    });
+
     it("restores the archive when the active backlog write fails", async () => {
       const b = makeBacklog();
       try {
         const internals = b.store as unknown as MarkdownInternals;
         const originalAppendArchive = internals.appendArchive.bind(b.store);
-        internals.appendArchive = (lines: string[]) => {
-          originalAppendArchive(lines);
+        internals.appendArchive = (point: unknown, lines: string[]) => {
+          const publication = originalAppendArchive(point, lines);
           writeFileSync(
             b.path,
             `${b.read()}\nmanual edit after archive append\n`,
             "utf8",
           );
+          return publication;
         };
 
         await expect(
@@ -1344,6 +1434,7 @@ describe("MarkdownStore", () => {
           message: expect.stringContaining("changed on disk"),
         });
         expect(b.archive()).toBe("");
+        expect(existsSync(join(b.dir, "done-archive.md"))).toBe(false);
         expect(b.read()).toContain("- [x] multi-line-w8");
       } finally {
         b.cleanup();

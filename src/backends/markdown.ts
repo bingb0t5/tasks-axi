@@ -1,10 +1,3 @@
-import {
-  appendFileSync,
-  mkdirSync,
-  statSync,
-  truncateSync,
-  unlinkSync,
-} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { AxiError } from "../errors.js";
 import { validateDependencyId, validateId } from "../id.js";
@@ -39,8 +32,16 @@ import type {
   PruneOptions,
   PruneResult,
   Store,
+  TaskSnapshot,
 } from "../store.js";
-import { atomicWrite, readFileSafe, withLock, withLocks } from "./lock.js";
+import {
+  atomicRemove,
+  atomicWrite,
+  readFileSafe,
+  withLock,
+  withLocks,
+} from "./lock.js";
+import { taskVersion } from "../task-version.js";
 import {
   type BacklogDoc,
   type Entry,
@@ -78,10 +79,9 @@ interface LoadedBacklogDoc {
   source: string | undefined;
 }
 
-interface ArchiveRestorePoint {
-  existed: boolean;
-  size: number;
-}
+type ArchiveRestorePoint =
+  | { state: "absent" }
+  | { state: "present"; content: string };
 
 function today(): string {
   // Local date (firstmate's dates are local, e.g. "2026-06-22"), not UTC.
@@ -89,12 +89,6 @@ function today(): string {
   const month = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${d.getFullYear()}-${month}-${day}`;
-}
-
-function errno(error: unknown): string {
-  return error && typeof error === "object" && "code" in error
-    ? String((error as NodeJS.ErrnoException).code)
-    : "UNKNOWN";
 }
 
 function normalizeTitle(title: string): string {
@@ -421,6 +415,21 @@ export class MarkdownStore implements Store {
     return found ? found.entry.task : null;
   }
 
+  async getSnapshot(id: string): Promise<TaskSnapshot | null> {
+    const doc = this.load();
+    const found = this.findEntry(doc, id);
+    if (!found) return null;
+    return {
+      task: found.entry.task,
+      version: taskVersion(
+        found.section.state,
+        found.entry.raw,
+        found.entry.task,
+      ),
+      items: this.allTasks(doc),
+    };
+  }
+
   async list(query: TaskQuery): Promise<{ items: Task[]; total: number }> {
     let items = this.allTasks(this.load());
     if (query.state) items = items.filter((t) => t.state === query.state);
@@ -633,12 +642,28 @@ export class MarkdownStore implements Store {
   }
 
   async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
-    return withLock(this.path, () => {
+    const lockPaths = patch.archiveBody
+      ? [this.path, this.noteArchivePath]
+      : [this.path];
+    return withLocks(lockPaths, () => {
       const loaded = this.loadForUpdate();
       const { doc } = loaded;
       const found = this.findEntry(doc, id);
       if (!found) throw new AxiError(`Task "${id}" not found`, "NOT_FOUND");
       const task = found.entry.task;
+      if (
+        patch.expectedVersion !== undefined &&
+        taskVersion(found.section.state, found.entry.raw, task) !==
+          patch.expectedVersion
+      ) {
+        throw new AxiError(
+          `Task "${id}" changed; conditional update refused`,
+          "CONFLICT",
+          [
+            `Read \`tasks-axi show ${id} --json\`, then retry with the new version`,
+          ],
+        );
+      }
       if (
         isPublicFollowupTask(task) &&
         (patch.title !== undefined ||
@@ -755,29 +780,59 @@ export class MarkdownStore implements Store {
           markChanged("links");
         }
       }
-      if (changed.length === 0) return { task, changed };
+      if (changed.length === 0) {
+        return {
+          task,
+          changed,
+          version: taskVersion(found.section.state, found.entry.raw, task),
+          items: this.allTasks(doc),
+        };
+      }
 
       task.links = deriveLinks(task.title);
       task.updated = this.now();
       found.entry.dirty = true;
+      let archivePublication: string | undefined;
       let archiveRestorePoint: ArchiveRestorePoint | undefined;
       if (archivedTask) {
         this.assertUnchanged(loaded);
         archiveRestorePoint = this.captureArchiveRestorePoint(
           this.noteArchivePath,
         );
-        this.appendNoteArchive(renderTaskLines(archivedTask));
+        archivePublication = this.appendNoteArchive(
+          archiveRestorePoint,
+          renderTaskLines(archivedTask),
+        );
         markChanged("archive");
       }
-      try {
+      if (
+        archivePublication !== undefined &&
+        archiveRestorePoint !== undefined
+      ) {
+        this.publishArchiveThenBacklog(
+          this.noteArchivePath,
+          archivePublication,
+          archiveRestorePoint,
+          loaded,
+        );
+      } else {
         this.persist(loaded);
-      } catch (error) {
-        if (archiveRestorePoint) {
-          this.restoreArchive(archiveRestorePoint, this.noteArchivePath);
-        }
-        throw error;
       }
-      return { task, changed };
+      const published = this.load();
+      const publishedEntry = this.findEntry(published, id);
+      if (!publishedEntry) {
+        throw new AxiError(`Task "${id}" not found after update`, "CONFLICT");
+      }
+      return {
+        task: publishedEntry.entry.task,
+        changed,
+        version: taskVersion(
+          publishedEntry.section.state,
+          publishedEntry.entry.raw,
+          publishedEntry.entry.task,
+        ),
+        items: this.allTasks(published),
+      };
     });
   }
 
@@ -1159,7 +1214,10 @@ export class MarkdownStore implements Store {
   // -------------------------------------------------------------------------
 
   async prune(options: PruneOptions): Promise<PruneResult> {
-    return withLock(this.path, () => {
+    const lockPaths = options.archive
+      ? [this.path, this.archivePath]
+      : [this.path];
+    return withLocks(lockPaths, () => {
       const loaded = this.loadForUpdate();
       const { doc } = loaded;
       const section = doc.sections.find((s) => s.state === options.state);
@@ -1195,17 +1253,28 @@ export class MarkdownStore implements Store {
         section.entries.splice(index, 1);
       }
 
+      let archivePublication: string | undefined;
       let archiveRestorePoint: ArchiveRestorePoint | undefined;
       if (options.archive) {
         this.assertUnchanged(loaded);
         archiveRestorePoint = this.captureArchiveRestorePoint();
-        this.appendArchive(archivedLines);
+        archivePublication = this.appendArchive(
+          archiveRestorePoint,
+          archivedLines,
+        );
       }
-      try {
+      if (
+        archivePublication !== undefined &&
+        archiveRestorePoint !== undefined
+      ) {
+        this.publishArchiveThenBacklog(
+          this.archivePath,
+          archivePublication,
+          archiveRestorePoint,
+          loaded,
+        );
+      } else {
         this.persist(loaded);
-      } catch (error) {
-        if (archiveRestorePoint) this.restoreArchive(archiveRestorePoint);
-        throw error;
       }
       return { archived: archivedIds.length, ids: archivedIds };
     });
@@ -1214,47 +1283,74 @@ export class MarkdownStore implements Store {
   private captureArchiveRestorePoint(
     path: string = this.archivePath,
   ): ArchiveRestorePoint {
-    try {
-      return { existed: true, size: statSync(path).size };
-    } catch (error) {
-      if (errno(error) === "ENOENT") return { existed: false, size: 0 };
-      throw error;
+    const content = readFileSafe(path);
+    return content === undefined
+      ? { state: "absent" }
+      : { state: "present", content };
+  }
+
+  private restoreArchive(point: ArchiveRestorePoint, path: string): void {
+    if (point.state === "present") {
+      atomicWrite(path, point.content);
+    } else {
+      atomicRemove(path);
     }
   }
 
-  private restoreArchive(
-    point: ArchiveRestorePoint,
-    path: string = this.archivePath,
+  private publishArchiveThenBacklog(
+    path: string,
+    content: string,
+    restorePoint: ArchiveRestorePoint,
+    loaded: LoadedBacklogDoc,
   ): void {
-    if (!point.existed) {
-      try {
-        unlinkSync(path);
-      } catch (error) {
-        if (errno(error) !== "ENOENT") throw error;
-      }
-      return;
-    }
-
+    atomicWrite(path, content);
     try {
-      truncateSync(path, point.size);
-    } catch (error) {
-      if (errno(error) !== "ENOENT") throw error;
+      this.persist(loaded);
+    } catch (backlogError) {
+      try {
+        this.restoreArchive(restorePoint, path);
+      } catch (rollbackError) {
+        const backlogMessage =
+          backlogError instanceof Error
+            ? backlogError.message
+            : String(backlogError);
+        const rollbackMessage =
+          rollbackError instanceof Error
+            ? rollbackError.message
+            : String(rollbackError);
+        throw new AxiError(
+          "Backlog publication and archive rollback both failed",
+          "CONFLICT",
+          [
+            `Backlog publication failed: ${backlogMessage}`,
+            `Archive rollback failed: ${rollbackMessage}`,
+            "Inspect both files before retrying",
+          ],
+        );
+      }
+      throw backlogError;
     }
   }
 
-  private appendArchive(lines: string[]): void {
-    this.appendArchiveBlock(this.archivePath, lines);
+  private appendArchive(point: ArchiveRestorePoint, lines: string[]): string {
+    return this.appendArchiveBlock(point, lines);
   }
 
-  private appendNoteArchive(lines: string[]): void {
-    this.appendArchiveBlock(this.noteArchivePath, lines);
+  private appendNoteArchive(
+    point: ArchiveRestorePoint,
+    lines: string[],
+  ): string {
+    return this.appendArchiveBlock(point, lines);
   }
 
-  private appendArchiveBlock(path: string, lines: string[]): void {
-    mkdirSync(dirname(path), { recursive: true });
+  private appendArchiveBlock(
+    point: ArchiveRestorePoint,
+    lines: string[],
+  ): string {
     const stamp = this.now();
     const block = `\n## Archived ${stamp}\n${lines.join("\n")}\n`;
-    appendFileSync(path, block, "utf8");
+    const content = point.state === "present" ? point.content : "";
+    return `${content}${block}`;
   }
 
   async render(): Promise<number> {

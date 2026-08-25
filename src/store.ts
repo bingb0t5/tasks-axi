@@ -53,12 +53,20 @@ export interface PruneResult {
  * removeDep/updatePublicFollowup. `prune` and `render` are optional and
  * capability-gated.
  */
+export interface TaskSnapshot {
+  task: Task;
+  version: string;
+  items: Task[];
+}
+
 export interface Store {
   capabilities(): Capabilities;
 
   // CRUD
   create(input: TaskInput): Promise<Task>;
   get(id: string): Promise<Task | null>;
+  /** Read the complete task and its deterministic current block version. */
+  getSnapshot(id: string): Promise<TaskSnapshot | null>;
   /** Apply a patch and report which fields actually changed. */
   update(id: string, patch: TaskPatch): Promise<TaskUpdateResult>;
   remove(id: string): Promise<Task>;
