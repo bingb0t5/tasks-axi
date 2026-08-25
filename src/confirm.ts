@@ -78,7 +78,12 @@ export function renderMutation(output: MutationOutput): string {
  * `null` for absent fields, plus the derived `blocked`/`blocked_by` when the
  * full task set is supplied.
  */
-export function taskToJson(task: Task, all?: Task[]): Record<string, unknown> {
+export function taskToJson(
+  task: Task,
+  all?: Task[],
+  version?: string,
+  complete = false,
+): Record<string, unknown> {
   const publicSummary = task.public_followup?.request.public_safe_summary;
   const json: Record<string, unknown> = {
     id: task.id,
@@ -110,6 +115,11 @@ export function taskToJson(task: Task, all?: Task[]): Record<string, unknown> {
   };
   if (task.public_followup) {
     json.public_followup = clonePublicFollowup(task.public_followup);
+  }
+  if (version !== undefined) json.version = version;
+  if (complete) {
+    json.updated = task.updated ?? null;
+    json.meta = task.meta ?? null;
   }
   if (all) {
     const blockers = activeBlockers(task, all);

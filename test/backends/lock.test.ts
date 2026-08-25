@@ -1,5 +1,8 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -71,26 +74,23 @@ describe("lock + atomic write", () => {
     expect(readFileSync(lockPath, "utf8")).toBe("other-holder\n");
   });
 
-  it("reports a stale held lock without removing it", async () => {
+  it("reclaims a stale lease without consulting PID liveness", async () => {
     const path = join(dir, "b.md");
     const lockPath = `${path}.lock`;
-    writeFileSync(lockPath, "crashed-holder\n");
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, "owner"), "a live unrelated PID is irrelevant");
+    writeFileSync(join(lockPath, "heartbeat"), "lease");
     const old = new Date(Date.now() - 120_000);
-    utimesSync(lockPath, old, old);
+    utimesSync(join(lockPath, "heartbeat"), old, old);
 
     await expect(
-      withLock(path, () => "never", {
+      withLock(path, () => "reclaimed", {
         staleMs: 30_000,
         timeoutMs: 20,
         retryMs: 5,
       }),
-    ).rejects.toMatchObject({
-      code: "LOCKED",
-      message: expect.stringContaining("looks stale"),
-      suggestions: [expect.stringContaining(lockPath)],
-    });
-    expect(readFileSync(lockPath, "utf8")).toBe("crashed-holder\n");
-    expect(existsSync(lockPath)).toBe(true);
+    ).resolves.toBe("reclaimed");
+    expect(existsSync(lockPath)).toBe(false);
   });
 
   it("does not release a different holder token", async () => {
@@ -98,10 +98,11 @@ describe("lock + atomic write", () => {
     const lockPath = `${path}.lock`;
 
     await withLock(path, () => {
-      writeFileSync(lockPath, "other-holder\n");
+      writeFileSync(join(lockPath, "owner"), "other-holder");
     });
 
-    expect(readFileSync(lockPath, "utf8")).toBe("other-holder\n");
+    expect(readFileSync(join(lockPath, "owner"), "utf8")).toBe("other-holder");
+    rmSync(lockPath, { recursive: true, force: true });
   });
 
   it("waits on a non-stale lock until it is released", async () => {
@@ -133,6 +134,43 @@ describe("lock + atomic write", () => {
     await first;
     await expect(second).resolves.toBe("second");
     expect(secondEntered).toBe(true);
+  });
+
+  it("reclaims a lease after its owner is killed", async () => {
+    const path = join(dir, "killed.md");
+    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
+    const script = `
+      const { withLock } = await import(${JSON.stringify(moduleUrl)});
+      await withLock(${JSON.stringify(path)}, async () => {
+        console.log("lease-ready");
+        await new Promise(() => {});
+      }, { staleMs: 50 });
+    `;
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("child did not acquire lease")), 2_000);
+      child.stdout.on("data", () => {
+        if (output.includes("lease-ready")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.once("error", reject);
+    });
+    child.kill("SIGKILL");
+    await once(child, "exit");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await expect(
+      withLock(path, () => "reclaimed", { staleMs: 50, timeoutMs: 500 }),
+    ).resolves.toBe("reclaimed");
   });
 
   it("serializes reversed multi-lock acquisition orders", async () => {

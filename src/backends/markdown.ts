@@ -39,8 +39,10 @@ import type {
   PruneOptions,
   PruneResult,
   Store,
+  TaskSnapshot,
 } from "../store.js";
 import { atomicWrite, readFileSafe, withLock, withLocks } from "./lock.js";
+import { taskVersion } from "../task-version.js";
 import {
   type BacklogDoc,
   type Entry,
@@ -421,6 +423,16 @@ export class MarkdownStore implements Store {
     return found ? found.entry.task : null;
   }
 
+  async getSnapshot(id: string): Promise<TaskSnapshot | null> {
+    const doc = this.load();
+    const found = this.findEntry(doc, id);
+    if (!found) return null;
+    return {
+      task: found.entry.task,
+      version: taskVersion(found.section.state, found.entry.raw, found.entry.task),
+    };
+  }
+
   async list(query: TaskQuery): Promise<{ items: Task[]; total: number }> {
     let items = this.allTasks(this.load());
     if (query.state) items = items.filter((t) => t.state === query.state);
@@ -639,6 +651,17 @@ export class MarkdownStore implements Store {
       const found = this.findEntry(doc, id);
       if (!found) throw new AxiError(`Task "${id}" not found`, "NOT_FOUND");
       const task = found.entry.task;
+      if (
+        patch.expectedVersion !== undefined &&
+        taskVersion(found.section.state, found.entry.raw, task) !==
+          patch.expectedVersion
+      ) {
+        throw new AxiError(
+          `Task "${id}" changed; conditional update refused`,
+          "CONFLICT",
+          [`Read \`tasks-axi show ${id} --json\`, then retry with the new version`],
+        );
+      }
       if (
         isPublicFollowupTask(task) &&
         (patch.title !== undefined ||

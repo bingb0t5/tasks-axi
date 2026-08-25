@@ -35,9 +35,10 @@ The CLI layer never knows which backend is active — it only talks to the `Stor
   The grammar validates it strictly on every read, excludes it from the human body, and re-emits it through render, move, transition, prune, and archive.
   Firstmate and other callers must use `tasks-axi public-followup` and `--json`, never parse or rewrite the comment.
   Generic worker readiness and lifecycle transitions cannot dispatch, complete, reopen, remove, or change the kind of an active obligation; only a posted receipt or Captain waiver completes it.
-- **Concurrency:** every mutation runs under `withLock` (advisory `<path>.lock`) and fails closed with a `LOCKED` error if another process holds the lock past the bounded timeout.
-  If the lock looks stale, the error tells the user to remove `<path>.lock` only after confirming no `tasks-axi` process is running.
-  Corruption-safety is guaranteed independently by atomic temp-file + rename writes, and a hand-edit landing between read and write is detected and refused.
+- **Concurrency:** every mutation runs under the portable tasks-axi-owned lease/heartbeat in `src/backends/lock.ts` and fails closed with a `LOCKED` error if another process holds the lock past the bounded timeout.
+  Lease age, not PID liveness, is authority; a killed owner stops heartbeats and a later tasks-axi process reclaims the stale lease. Never remove a live lease manually.
+- **Conditional task contract:** `show <id> --json` emits the complete task plus a deterministic SHA-256 `version` of that task block. `add` accepts an atomic create-time hold; `update --if-version` compares under the shared lock and atomically combines content with hold preservation, set, or `--clear-hold`. See `src/task-version.ts`, `src/commands/crud.ts`, and `README.md`.
+  Corruption-safety is guaranteed independently by atomic same-directory temp-file + rename writes, and a hand-edit landing between read and write is detected and refused. Single-file and multi-file mutations use the same lock owner.
   Reads do not lock.
 
 ## Conventions

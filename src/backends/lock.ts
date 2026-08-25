@@ -1,25 +1,23 @@
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { AxiError } from "../errors.js";
 
 /**
- * Advisory lockfile for reducing lost updates in the low-contention
- * single-supervisor model. Corruption-safety is guaranteed independently by
- * atomic temp-file + rename writes: readers see either the whole old file or
- * the whole new file, never a torn write.
+ * Portable tasks-axi-owned lease. The lock path is a directory acquired with
+ * mkdir (atomic on Linux, macOS, and Windows); its heartbeat is refreshed by
+ * the owner. PID is deliberately only diagnostic metadata, never authority:
+ * a dead process is reclaimed by lease age, even if its PID was reused.
  */
-
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 2_500;
 const LOCK_RETRY_MS = 25;
@@ -39,11 +37,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function lockToken(): string {
-  lockTokenCounter += 1;
-  return `${process.pid}:${randomNonce()}:${Date.now()}:${lockTokenCounter}\n`;
-}
-
 function errno(error: unknown): string {
   return error && typeof error === "object" && "code" in error
     ? String((error as NodeJS.ErrnoException).code)
@@ -56,36 +49,86 @@ function randomNonce(): string {
     .slice(2)}`;
 }
 
-function releaseLock(lockPath: string, token: string): void {
-  let observed: string;
+function lockToken(): string {
+  lockTokenCounter += 1;
+  return `${randomNonce()}-${Date.now()}-${lockTokenCounter}`;
+}
+
+function heartbeatPath(lockPath: string): string {
+  return `${lockPath}/heartbeat`;
+}
+
+function ownerPath(lockPath: string): string {
+  return `${lockPath}/owner`;
+}
+
+function leaseAge(lockPath: string): number | undefined {
   try {
-    observed = readFileSync(lockPath, "utf8");
+    const heartbeat = statSync(heartbeatPath(lockPath));
+    return Date.now() - heartbeat.mtimeMs;
   } catch (error) {
-    if (errno(error) === "ENOENT") return;
+    if (errno(error) !== "ENOENT" && errno(error) !== "ENOTDIR") throw error;
+    try {
+      return Date.now() - statSync(lockPath).mtimeMs;
+    } catch (inner) {
+      if (errno(inner) === "ENOENT") return undefined;
+      throw inner;
+    }
+  }
+}
+
+function isStale(lockPath: string, staleMs: number): boolean {
+  const age = leaseAge(lockPath);
+  return age !== undefined && age > staleMs;
+}
+
+/** Reclaim by rename, so two waiters cannot both remove a new owner's lease. */
+function reclaimStale(lockPath: string, staleMs: number): boolean {
+  if (!isStale(lockPath, staleMs)) return false;
+  const quarantine = `${lockPath}.reclaim-${process.pid}-${randomNonce()}`;
+  try {
+    renameSync(lockPath, quarantine);
+  } catch (error) {
+    if (errno(error) === "ENOENT") return false;
+    // Another waiter may have won the rename. Keep waiting rather than
+    // deleting a path that could now belong to a new owner.
+    if (errno(error) === "EEXIST" || errno(error) === "EPERM") return false;
     throw error;
   }
-  if (observed !== token) return;
-
   try {
-    unlinkSync(lockPath);
+    rmSync(quarantine, { recursive: true, force: true });
+  } catch {
+    // The lease has already been removed from the authoritative path. The
+    // quarantine is harmless and can be cleaned up by the next acquisition.
+  }
+  return true;
+}
+
+function sameOwner(lockPath: string, token: string): boolean {
+  try {
+    return readFileSync(ownerPath(lockPath), "utf8") === token;
+  } catch {
+    return false;
+  }
+}
+
+function releaseLock(lockPath: string, token: string, timer: NodeJS.Timeout) {
+  clearInterval(timer);
+  if (!sameOwner(lockPath, token)) return;
+  try {
+    rmSync(lockPath, { recursive: true, force: true });
   } catch (error) {
     if (errno(error) !== "ENOENT") throw error;
   }
 }
 
 function lockedError(lockPath: string, staleMs: number): AxiError {
-  try {
-    if (Date.now() - statSync(lockPath).mtimeMs > staleMs) {
-      return new AxiError(
-        `backlog lock looks stale: ${lockPath}`,
-        "LOCKED",
-        [
-          `If no tasks-axi process is running, remove ${lockPath} and retry`,
-        ],
-      );
-    }
-  } catch (error) {
-    if (errno(error) !== "ENOENT") throw error;
+  if (isStale(lockPath, staleMs)) {
+    return new AxiError(
+      `backlog lock lease is stale: ${lockPath}`,
+      "LOCKED",
+      ["Retry so tasks-axi can reclaim the expired lease"],
+    );
   }
   return new AxiError(
     "backlog is locked by another tasks-axi process",
@@ -104,12 +147,12 @@ export function readFileSafe(path: string): string | undefined {
   }
 }
 
-/** Write `content` atomically: temp file in the same dir, then rename over. */
+/** Write content atomically: temp file in the same dir, then rename over. */
 export function atomicWrite(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${Math.floor(
     performance.now() * 1000,
-  )}`;
+  )}-${randomNonce()}`;
   writeFileSync(tmp, content, "utf8");
   try {
     renameSync(tmp, path);
@@ -136,18 +179,30 @@ async function acquireLock(
 
   while (true) {
     try {
-      const fd = openSync(lockPath, "wx");
+      mkdirSync(lockPath);
       const token = lockToken();
-      try {
-        writeSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      return {
-        release: () => releaseLock(lockPath, token),
-      };
+      // This metadata is for ownership-safe release only. It is never used to
+      // decide whether a lease is live.
+      writeFileSync(ownerPath(lockPath), token, "utf8");
+      writeFileSync(heartbeatPath(lockPath), token, "utf8");
+      const heartbeatEvery = Math.max(10, Math.floor(staleMs / 3));
+      const timer = setInterval(() => {
+        try {
+          if (!sameOwner(lockPath, token)) {
+            clearInterval(timer);
+            return;
+          }
+          const now = new Date();
+          utimesSync(heartbeatPath(lockPath), now, now);
+        } catch {
+          clearInterval(timer);
+        }
+      }, heartbeatEvery);
+      timer.unref();
+      return { release: () => releaseLock(lockPath, token, timer) };
     } catch (error) {
       if (errno(error) !== "EEXIST") throw error;
+      if (reclaimStale(lockPath, staleMs)) continue;
 
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -158,7 +213,7 @@ async function acquireLock(
   throw lockedError(lockPath, staleMs);
 }
 
-/** Run `fn` while holding the advisory lock for `path`, releasing it after. */
+/** Run fn while holding the advisory lease for path. */
 export async function withLock<T>(
   path: string,
   fn: () => Promise<T> | T,
@@ -191,7 +246,7 @@ export async function withLocks<T>(
   }
 }
 
-/** True when a lockfile currently exists for `path`. */
+/** True when a lease directory currently exists for path. */
 export function isLocked(path: string): boolean {
   return existsSync(`${path}.lock`);
 }

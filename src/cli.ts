@@ -66,12 +66,12 @@ export const TOP_HELP = `usage: tasks-axi [command] [args] [flags]
 commands[19]:
   (none)=dashboard, add, list, show, start, done, reopen, update, rm, block, unblock, hold, unhold, ready, public-followup, mv, prune, render, setup
 flags[4]:
-  --backend <name> (after command), --file <path> (after command), --json (mutations: machine-readable result), --help, -v/-V/--version
+  --backend <name> (after command), --file <path> (after command), --json (complete read or machine-readable mutation result), --help, -v/-V/--version
 examples:
   tasks-axi
   tasks-axi add homemux-h7 "owns HomeMux end to end" --kind secondmate --start
   tasks-axi list --state queued
-  tasks-axi show homemux-h7 --full
+  tasks-axi show homemux-h7 --json
   tasks-axi done sm-idle-handoff-q8 --pr https://github.com/o/r/pull/42
   tasks-axi block fm-x --by treehouse-lease-t4
   tasks-axi hold fm-x --reason "captain decision pending" --kind captain

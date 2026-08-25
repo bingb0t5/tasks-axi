@@ -26,7 +26,9 @@ import {
 } from "../id.js";
 import {
   STATES,
+  HOLD_KINDS,
   type Dep,
+  type Hold,
   type State,
   type TaskInput,
   type TaskLink,
@@ -49,6 +51,7 @@ flags:
   --kind <ship|scout|docs|...>, --repo <name>, --body <text> or --body-file <path>
   --start (place in In flight) | --queue (place in Queued, default)
   --blocked-by <id> (repeatable, must exist), --pr <url>, --report <path>, --priority <0-4>
+  --hold-reason <text> [--hold-kind <kind>] [--hold-until YYYY-MM-DD]
   --mint [--prefix <p>]   mint a slug-xx id from the title instead of passing one
   --json   print the resulting task as a JSON object
 examples:
@@ -67,11 +70,14 @@ examples:
   tasks-axi list --repo no-mistakes --fields blocked_by,created
   tasks-axi list --blocked`;
 
-export const SHOW_HELP = `usage: tasks-axi show <id> [--full]
+export const SHOW_HELP = `usage: tasks-axi show <id> [flags]
 aliases: view
+flags:
+  --full   show complete body text in the human-readable view
+  --json   return the complete task and its deterministic version
 examples:
   tasks-axi show homemux-h7
-  tasks-axi show homemux-h7 --full`;
+  tasks-axi show homemux-h7 --json`;
 
 export const UPDATE_HELP = `usage: tasks-axi update <id> [flags]
 aliases: edit
@@ -79,6 +85,9 @@ flags:
   --title <text>, --body <text> or --body-file <path>
   --archive-body   with --body/--body-file, archive the previous body
   --repo <name>, --kind <name>, --priority <0-4>, --pr <url>, --report <path>
+  --hold-reason <text> [--hold-kind <kind>] [--hold-until YYYY-MM-DD]
+  --clear-hold   clear the current hold (mutually exclusive with hold flags)
+  --if-version <sha256>   refuse the write if the task block changed
   --json   print the resulting task as a JSON object
 examples:
   tasks-axi show nm-release-validation --full
@@ -176,6 +185,56 @@ function parseListStateFlag(raw: string | undefined): ListState | undefined {
   );
 }
 
+function parseHoldFlags(
+  args: string[],
+): { hold?: Hold; supplied: boolean } {
+  const reason = requireSafeTagFlagValue(
+    "--hold-reason",
+    takeFlag(args, "--hold-reason"),
+  );
+  const kind = requireNonEmptySingleLineFlagValue(
+    "--hold-kind",
+    takeFlag(args, "--hold-kind"),
+  );
+  const until = requireNonEmptySingleLineFlagValue(
+    "--hold-until",
+    takeFlag(args, "--hold-until"),
+  );
+  const supplied = reason !== undefined || kind !== undefined || until !== undefined;
+  if (!supplied) return { supplied: false };
+  if (reason === undefined) {
+    throw new AxiError(
+      "--hold-kind and --hold-until require --hold-reason",
+      "VALIDATION_ERROR",
+    );
+  }
+  if (kind !== undefined && !(HOLD_KINDS as readonly string[]).includes(kind)) {
+    throw new AxiError(
+      `--hold-kind must be one of ${HOLD_KINDS.join(", ")}`,
+      "VALIDATION_ERROR",
+    );
+  }
+  return {
+    supplied: true,
+    hold: {
+      reason,
+      ...(kind !== undefined ? { kind: kind as Hold["kind"] } : {}),
+      ...(until !== undefined ? { until } : {}),
+    },
+  };
+}
+
+function parseVersion(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!/^[a-f0-9]{64}$/.test(raw)) {
+    throw new AxiError(
+      "--if-version must be a 64-character lowercase SHA-256 digest",
+      "VALIDATION_ERROR",
+    );
+  }
+  return raw;
+}
+
 function parsePriority(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   if (!/^[0-4]$/.test(raw)) {
@@ -237,6 +296,7 @@ export async function addCommand(
   const pr = takeFlag(args, "--pr");
   const report = takeFlag(args, "--report");
   const priority = parsePriority(takeFlag(args, "--priority"));
+  const holdFlags = parseHoldFlags(args);
   const deps = parseDeps(args);
   const json = takeBoolFlag(args, "--json");
   const start = takeBoolFlag(args, "--start");
@@ -335,6 +395,7 @@ export async function addCommand(
   if (repo) input.repo = repo;
   if (body !== undefined) input.body = body;
   if (priority !== undefined) input.priority = priority;
+  if (holdFlags.hold) input.hold = holdFlags.hold;
 
   const task = await store.create(input);
   const all = (await store.list({})).items;
@@ -463,6 +524,7 @@ export async function showCommand(
   const { store } = requireCtx(context);
   const args = [...rawArgs];
   const full = takeBoolFlag(args, "--full");
+  const json = takeBoolFlag(args, "--json");
   const positionals = requirePositionals(args, 1, 1, SHOW_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
 
@@ -471,6 +533,20 @@ export async function showCommand(
 
   const all = (await store.list({})).items;
   const isBlocked = blockedIds(all).has(id);
+  if (json) {
+    const snapshot = await store.getSnapshot(id);
+    if (!snapshot) throw notFound(id, { globals: context?.suggestionGlobals });
+    return JSON.stringify(
+      {
+        ok: true,
+        action: "show",
+        version: snapshot.version,
+        task: taskToJson(snapshot.task, all, snapshot.version, true),
+      },
+      null,
+      2,
+    );
+  }
 
   const blocks = [renderTaskDetail(task, all, full)];
   const help =
@@ -508,6 +584,15 @@ export async function updateCommand(
   const priority = parsePriority(takeFlag(args, "--priority"));
   const pr = takeFlag(args, "--pr");
   const report = takeFlag(args, "--report");
+  const holdFlags = parseHoldFlags(args);
+  const clearHold = takeBoolFlag(args, "--clear-hold");
+  const ifVersion = parseVersion(takeFlag(args, "--if-version"));
+  if (clearHold && holdFlags.supplied) {
+    throw new AxiError(
+      "Use either --clear-hold or hold flags, not both",
+      "VALIDATION_ERROR",
+    );
+  }
   const positionals = requirePositionals(
     args,
     1,
@@ -546,8 +631,11 @@ export async function updateCommand(
   if (priority !== undefined) patch.priority = priority;
   const addLinks = parseLinks(pr, report);
   if (addLinks.length > 0) patch.addLinks = addLinks;
+  if (holdFlags.hold) patch.hold = holdFlags.hold;
+  if (clearHold) patch.hold = null;
+  if (ifVersion !== undefined) patch.expectedVersion = ifVersion;
 
-  if (Object.keys(patch).length === 0) {
+  if (Object.keys(patch).filter((key) => key !== "expectedVersion").length === 0) {
     throw new AxiError("Nothing to update", "VALIDATION_ERROR", [
       "Pass a field, e.g. --title, --body, --body-file, --repo, or --kind",
     ]);
@@ -572,7 +660,11 @@ export async function updateCommand(
       action: "update",
       ...(already ? { already: true } : {}),
       changed,
-      task: taskToJson(task, all),
+      task: taskToJson(
+        task,
+        all,
+        (await store.getSnapshot(id))?.version,
+      ),
     },
     detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
     suggestions: getSuggestions({
