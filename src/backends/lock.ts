@@ -3,7 +3,9 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -59,26 +61,40 @@ function lockToken(): string {
   return `${randomNonce()}-${Date.now()}-${lockTokenCounter}`;
 }
 
-function heartbeatPath(lockPath: string): string {
-  return `${lockPath}/heartbeat`;
+function heartbeatPath(lockPath: string, token: string): string {
+  return `${lockPath}/heartbeat-${token}`;
 }
 
-function ownerPath(lockPath: string): string {
-  return `${lockPath}/owner`;
+function ownerPath(lockPath: string, token: string): string {
+  return `${lockPath}/owner-${token}`;
+}
+
+function currentOwnerToken(lockPath: string): string | undefined {
+  try {
+    const owner = readdirSync(lockPath).find((name) => name.startsWith("owner-"));
+    return owner?.slice("owner-".length);
+  } catch (error) {
+    if (errno(error) === "ENOENT" || errno(error) === "ENOTDIR") {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 function leaseAge(lockPath: string): number | undefined {
-  try {
-    const heartbeat = statSync(heartbeatPath(lockPath));
-    return Date.now() - heartbeat.mtimeMs;
-  } catch (error) {
-    if (errno(error) !== "ENOENT" && errno(error) !== "ENOTDIR") throw error;
+  const token = currentOwnerToken(lockPath);
+  if (token !== undefined) {
     try {
-      return Date.now() - statSync(lockPath).mtimeMs;
-    } catch (inner) {
-      if (errno(inner) === "ENOENT") return undefined;
-      throw inner;
+      return Date.now() - statSync(heartbeatPath(lockPath, token)).mtimeMs;
+    } catch (error) {
+      if (errno(error) !== "ENOENT" && errno(error) !== "ENOTDIR") throw error;
     }
+  }
+  try {
+    return Date.now() - statSync(lockPath).mtimeMs;
+  } catch (error) {
+    if (errno(error) === "ENOENT") return undefined;
+    throw error;
   }
 }
 
@@ -118,53 +134,7 @@ function reclaimStale(lockPath: string, staleMs: number): boolean {
 }
 
 function sameOwner(lockPath: string, token: string): boolean {
-  try {
-    return readFileSync(ownerPath(lockPath), "utf8") === token;
-  } catch {
-    return false;
-  }
-}
-
-async function withLeaseTransition<T>(
-  lockPath: string,
-  deadline: number,
-  retryMs: number,
-  fn: () => T,
-): Promise<T> {
-  const transitionPath = `${lockPath}.transition`;
-  while (true) {
-    try {
-      mkdirSync(transitionPath);
-      break;
-    } catch (error) {
-      if (errno(error) !== "EEXIST") throw error;
-      const age = leaseAge(transitionPath);
-      if (age !== undefined && age > LOCK_STALE_MS) {
-        const quarantine = `${transitionPath}.stale-${process.pid}-${randomNonce()}`;
-        try {
-          renameSync(transitionPath, quarantine);
-          rmSync(quarantine, { recursive: true, force: true });
-          continue;
-        } catch (inner) {
-          if (errno(inner) !== "ENOENT" && errno(inner) !== "EEXIST") {
-            throw inner;
-          }
-        }
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new AxiError("backlog lease transition is locked", "LOCKED", [
-          "Wait a moment and retry",
-        ]);
-      }
-      await sleep(Math.min(retryMs, remaining));
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    rmSync(transitionPath, { recursive: true, force: true });
-  }
+  return existsSync(ownerPath(lockPath, token));
 }
 
 async function releaseLock(
@@ -173,26 +143,21 @@ async function releaseLock(
   timer: NodeJS.Timeout,
 ) {
   clearInterval(timer);
-  await withLeaseTransition(
-    lockPath,
-    Date.now() + LOCK_TIMEOUT_MS,
-    LOCK_RETRY_MS,
-    () => {
-      if (!sameOwner(lockPath, token)) return;
-      const quarantine = `${lockPath}.release-${process.pid}-${randomNonce()}`;
-      try {
-        renameSync(lockPath, quarantine);
-      } catch (error) {
-        if (errno(error) === "ENOENT") return;
-        throw error;
-      }
-      if (!sameOwner(quarantine, token)) {
-        renameSync(quarantine, lockPath);
-        return;
-      }
-      rmSync(quarantine, { recursive: true, force: true });
-    },
-  );
+  for (const path of [
+    heartbeatPath(lockPath, token),
+    ownerPath(lockPath, token),
+  ]) {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if (errno(error) !== "ENOENT") throw error;
+    }
+  }
+  try {
+    rmdirSync(lockPath);
+  } catch (error) {
+    if (errno(error) !== "ENOENT" && errno(error) !== "ENOTEMPTY") throw error;
+  }
 }
 
 function createLease(
@@ -213,8 +178,8 @@ function createLease(
     }
   }
   const token = lockToken();
-  writeFileSync(ownerPath(lockPath), token, "utf8");
-  writeFileSync(heartbeatPath(lockPath), token, "utf8");
+  writeFileSync(ownerPath(lockPath, token), token, "utf8");
+  writeFileSync(heartbeatPath(lockPath, token), token, "utf8");
   const heartbeatEvery = Math.max(10, Math.floor(staleMs / 3));
   const timer = setInterval(() => {
     try {
@@ -223,7 +188,7 @@ function createLease(
         return;
       }
       const now = new Date();
-      utimesSync(heartbeatPath(lockPath), now, now);
+      utimesSync(heartbeatPath(lockPath, token), now, now);
     } catch {
       clearInterval(timer);
     }
@@ -236,7 +201,7 @@ function createLease(
   };
 }
 
-export function assertLockOwned(path: string): void {
+function ownedLock(path: string): { lockPath: string; token: string } {
   const token = heldLocks.getStore()?.get(resolve(path));
   if (token === undefined) {
     throw new AxiError("backlog lock ownership is required", "LOCKED", [
@@ -249,8 +214,13 @@ export function assertLockOwned(path: string): void {
       "Retry the mutation against the latest backlog",
     ]);
   }
+  return { lockPath, token };
+}
+
+export function assertLockOwned(path: string): void {
+  const { lockPath } = ownedLock(path);
   const now = new Date();
-  utimesSync(heartbeatPath(lockPath), now, now);
+  utimesSync(heartbeatPath(lockPath, token), now, now);
 }
 
 function lockedError(lockPath: string, staleMs: number): AxiError {
@@ -280,14 +250,22 @@ export function readFileSafe(path: string): string | undefined {
 
 /** Write content atomically: temp file in the same dir, then rename over. */
 export function atomicWrite(path: string, content: string): void {
-  assertLockOwned(path);
+  const { lockPath, token } = ownedLock(path);
+  const now = new Date();
+  utimesSync(heartbeatPath(lockPath, token), now, now);
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}-${Math.floor(
+  const tmp = `${lockPath}/publish-${token}-${process.pid}-${Math.floor(
     performance.now() * 1000,
   )}-${randomNonce()}`;
   writeFileSync(tmp, content, "utf8");
   try {
-    assertLockOwned(path);
+    const current = ownedLock(path);
+    const refreshed = new Date();
+    utimesSync(
+      heartbeatPath(current.lockPath, current.token),
+      refreshed,
+      refreshed,
+    );
     renameSync(tmp, path);
   } catch (error) {
     try {
@@ -311,12 +289,7 @@ async function acquireLock(
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
-    const handle = await withLeaseTransition(
-      lockPath,
-      deadline,
-      retryMs,
-      () => createLease(targetPath, lockPath, staleMs),
-    );
+    const handle = createLease(targetPath, lockPath, staleMs);
     if (handle) return handle;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;

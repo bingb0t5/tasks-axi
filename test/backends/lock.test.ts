@@ -79,10 +79,13 @@ describe("lock + atomic write", () => {
     const path = join(dir, "b.md");
     const lockPath = `${path}.lock`;
     mkdirSync(lockPath);
-    writeFileSync(join(lockPath, "owner"), "a live unrelated PID is irrelevant");
-    writeFileSync(join(lockPath, "heartbeat"), "lease");
+    writeFileSync(
+      join(lockPath, "owner-unrelated-pid"),
+      "a live unrelated PID is irrelevant",
+    );
+    writeFileSync(join(lockPath, "heartbeat-unrelated-pid"), "lease");
     const old = new Date(Date.now() - 120_000);
-    utimesSync(join(lockPath, "heartbeat"), old, old);
+    utimesSync(join(lockPath, "heartbeat-unrelated-pid"), old, old);
 
     await expect(
       withLock(path, () => "reclaimed", {
@@ -99,10 +102,12 @@ describe("lock + atomic write", () => {
     const lockPath = `${path}.lock`;
 
     await withLock(path, () => {
-      writeFileSync(join(lockPath, "owner"), "other-holder");
+      writeFileSync(join(lockPath, "owner-other-holder"), "other-holder");
     });
 
-    expect(readFileSync(join(lockPath, "owner"), "utf8")).toBe("other-holder");
+    expect(readFileSync(join(lockPath, "owner-other-holder"), "utf8")).toBe(
+      "other-holder",
+    );
     rmSync(lockPath, { recursive: true, force: true });
   });
 
@@ -114,36 +119,21 @@ describe("lock + atomic write", () => {
     await withLock(path, () => {
       renameSync(lockPath, expiredPath);
       mkdirSync(lockPath);
-      writeFileSync(join(lockPath, "owner"), "successor-owner");
-      writeFileSync(join(lockPath, "heartbeat"), "successor-owner");
+      writeFileSync(
+        join(lockPath, "owner-successor-owner"),
+        "successor-owner",
+      );
+      writeFileSync(
+        join(lockPath, "heartbeat-successor-owner"),
+        "successor-owner",
+      );
     });
 
-    expect(readFileSync(join(lockPath, "owner"), "utf8")).toBe(
-      "successor-owner",
-    );
+    expect(
+      readFileSync(join(lockPath, "owner-successor-owner"), "utf8"),
+    ).toBe("successor-owner");
     rmSync(expiredPath, { recursive: true, force: true });
     rmSync(lockPath, { recursive: true, force: true });
-  });
-
-  it("blocks successor acquisition during a lease transition", async () => {
-    const path = join(dir, "transition.md");
-    const transitionPath = `${path}.lock.transition`;
-    mkdirSync(transitionPath);
-    let entered = false;
-
-    const successor = withLock(
-      path,
-      () => {
-        entered = true;
-      },
-      { timeoutMs: 500, retryMs: 5 },
-    );
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(entered).toBe(false);
-
-    rmSync(transitionPath, { recursive: true, force: true });
-    await successor;
-    expect(entered).toBe(true);
   });
 
   it("waits on a non-stale lock until it is released", async () => {
@@ -212,6 +202,62 @@ describe("lock + atomic write", () => {
     await expect(
       withLock(path, () => "reclaimed", { staleMs: 50, timeoutMs: 500 }),
     ).resolves.toBe("reclaimed");
+  });
+
+  it("prevents a reclaimed owner from publishing after it resumes", async () => {
+    const path = join(dir, "fenced.md");
+    const moduleUrl = new URL("../../src/backends/lock.ts", import.meta.url).href;
+    const script = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (...args) => {
+        write(...args);
+        if (String(args[0]).includes("/publish-")) {
+          console.log("publication-prepared");
+          process.kill(process.pid, "SIGSTOP");
+        }
+      };
+      syncBuiltinESMExports();
+      const { atomicWrite, withLock } = await import(${JSON.stringify(moduleUrl)});
+      await withLock(${JSON.stringify(path)}, () => {
+        atomicWrite(${JSON.stringify(path)}, "stale publication");
+      }, { staleMs: 50 });
+    `;
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "ignore"] },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("child did not prepare publication")),
+        2_000,
+      );
+      child.stdout.on("data", () => {
+        if (output.includes("publication-prepared")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.once("error", reject);
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await withLock(
+      path,
+      () => atomicWrite(path, "successor publication"),
+      { staleMs: 50, timeoutMs: 500 },
+    );
+    child.kill("SIGCONT");
+    const [code] = (await once(child, "exit")) as [number | null];
+
+    expect(code).not.toBe(0);
+    expect(readFileSync(path, "utf8")).toBe("successor publication");
   });
 
   it("serializes reversed multi-lock acquisition orders", async () => {
