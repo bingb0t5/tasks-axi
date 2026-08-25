@@ -25,7 +25,7 @@ const LOCK_RETRY_MS = 25;
 let lockTokenCounter = 0;
 
 export interface LockHandle {
-  release(): void;
+  release(): Promise<void>;
   path: string;
   token: string;
 }
@@ -125,29 +125,115 @@ function sameOwner(lockPath: string, token: string): boolean {
   }
 }
 
-function releaseLock(lockPath: string, token: string, timer: NodeJS.Timeout) {
-  clearInterval(timer);
-  if (!sameOwner(lockPath, token)) return;
-  const quarantine = `${lockPath}.release-${process.pid}-${randomNonce()}`;
-  try {
-    renameSync(lockPath, quarantine);
-  } catch (error) {
-    if (errno(error) === "ENOENT") return;
-    throw error;
-  }
-  if (!sameOwner(quarantine, token)) {
+async function withLeaseTransition<T>(
+  lockPath: string,
+  deadline: number,
+  retryMs: number,
+  fn: () => T,
+): Promise<T> {
+  const transitionPath = `${lockPath}.transition`;
+  while (true) {
     try {
-      renameSync(quarantine, lockPath);
+      mkdirSync(transitionPath);
+      break;
     } catch (error) {
-      if (errno(error) !== "EEXIST" && errno(error) !== "ENOENT") throw error;
+      if (errno(error) !== "EEXIST") throw error;
+      const age = leaseAge(transitionPath);
+      if (age !== undefined && age > LOCK_STALE_MS) {
+        const quarantine = `${transitionPath}.stale-${process.pid}-${randomNonce()}`;
+        try {
+          renameSync(transitionPath, quarantine);
+          rmSync(quarantine, { recursive: true, force: true });
+          continue;
+        } catch (inner) {
+          if (errno(inner) !== "ENOENT" && errno(inner) !== "EEXIST") {
+            throw inner;
+          }
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new AxiError("backlog lease transition is locked", "LOCKED", [
+          "Wait a moment and retry",
+        ]);
+      }
+      await sleep(Math.min(retryMs, remaining));
     }
-    return;
   }
   try {
-    rmSync(quarantine, { recursive: true, force: true });
-  } catch (error) {
-    if (errno(error) !== "ENOENT") throw error;
+    return fn();
+  } finally {
+    rmSync(transitionPath, { recursive: true, force: true });
   }
+}
+
+async function releaseLock(
+  lockPath: string,
+  token: string,
+  timer: NodeJS.Timeout,
+) {
+  clearInterval(timer);
+  await withLeaseTransition(
+    lockPath,
+    Date.now() + LOCK_TIMEOUT_MS,
+    LOCK_RETRY_MS,
+    () => {
+      if (!sameOwner(lockPath, token)) return;
+      const quarantine = `${lockPath}.release-${process.pid}-${randomNonce()}`;
+      try {
+        renameSync(lockPath, quarantine);
+      } catch (error) {
+        if (errno(error) === "ENOENT") return;
+        throw error;
+      }
+      if (!sameOwner(quarantine, token)) {
+        renameSync(quarantine, lockPath);
+        return;
+      }
+      rmSync(quarantine, { recursive: true, force: true });
+    },
+  );
+}
+
+function createLease(
+  targetPath: string,
+  lockPath: string,
+  staleMs: number,
+): LockHandle | undefined {
+  try {
+    mkdirSync(lockPath);
+  } catch (error) {
+    if (errno(error) !== "EEXIST") throw error;
+    if (!reclaimStale(lockPath, staleMs)) return undefined;
+    try {
+      mkdirSync(lockPath);
+    } catch (inner) {
+      if (errno(inner) === "EEXIST") return undefined;
+      throw inner;
+    }
+  }
+  const token = lockToken();
+  writeFileSync(ownerPath(lockPath), token, "utf8");
+  writeFileSync(heartbeatPath(lockPath), token, "utf8");
+  const heartbeatEvery = Math.max(10, Math.floor(staleMs / 3));
+  const timer = setInterval(() => {
+    try {
+      if (!sameOwner(lockPath, token)) {
+        clearInterval(timer);
+        return;
+      }
+      const now = new Date();
+      utimesSync(heartbeatPath(lockPath), now, now);
+    } catch {
+      clearInterval(timer);
+    }
+  }, heartbeatEvery);
+  timer.unref();
+  return {
+    path: resolve(targetPath),
+    token,
+    release: () => releaseLock(lockPath, token, timer),
+  };
 }
 
 export function assertLockOwned(path: string): void {
@@ -225,40 +311,16 @@ async function acquireLock(
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
-    try {
-      mkdirSync(lockPath);
-      const token = lockToken();
-      // This metadata is for ownership-safe release only. It is never used to
-      // decide whether a lease is live.
-      writeFileSync(ownerPath(lockPath), token, "utf8");
-      writeFileSync(heartbeatPath(lockPath), token, "utf8");
-      const heartbeatEvery = Math.max(10, Math.floor(staleMs / 3));
-      const timer = setInterval(() => {
-        try {
-          if (!sameOwner(lockPath, token)) {
-            clearInterval(timer);
-            return;
-          }
-          const now = new Date();
-          utimesSync(heartbeatPath(lockPath), now, now);
-        } catch {
-          clearInterval(timer);
-        }
-      }, heartbeatEvery);
-      timer.unref();
-      return {
-        path: resolve(targetPath),
-        token,
-        release: () => releaseLock(lockPath, token, timer),
-      };
-    } catch (error) {
-      if (errno(error) !== "EEXIST") throw error;
-      if (reclaimStale(lockPath, staleMs)) continue;
-
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await sleep(Math.min(retryMs, remaining));
-    }
+    const handle = await withLeaseTransition(
+      lockPath,
+      deadline,
+      retryMs,
+      () => createLease(targetPath, lockPath, staleMs),
+    );
+    if (handle) return handle;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(retryMs, remaining));
   }
 
   throw lockedError(lockPath, staleMs);
@@ -276,7 +338,7 @@ export async function withLock<T>(
     locks.set(handle.path, handle.token);
     return await heldLocks.run(locks, fn);
   } finally {
-    handle.release();
+    await handle.release();
   }
 }
 
@@ -297,7 +359,7 @@ export async function withLocks<T>(
     for (const handle of handles) locks.set(handle.path, handle.token);
     return await heldLocks.run(locks, fn);
   } finally {
-    for (const handle of handles.reverse()) handle.release();
+    for (const handle of handles.reverse()) await handle.release();
   }
 }
 
