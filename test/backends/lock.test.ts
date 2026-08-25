@@ -268,11 +268,12 @@ describe("lock + atomic write", () => {
     const script = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
-      const write = fs.writeFileSync;
-      fs.writeFileSync = (...args) => {
-        write(...args);
-        if (String(args[0]).includes("/publish-")) {
-          console.log("publication-prepared");
+      const touch = fs.utimesSync;
+      let touches = 0;
+      fs.utimesSync = (...args) => {
+        touch(...args);
+        if (String(args[0]).includes("/heartbeat-") && ++touches === 2) {
+          console.log("publication-verified");
           process.kill(process.pid, "SIGSTOP");
         }
       };
@@ -293,11 +294,11 @@ describe("lock + atomic write", () => {
     });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(
-        () => reject(new Error("child did not prepare publication")),
+        () => reject(new Error("child did not verify publication")),
         2_000,
       );
       child.stdout.on("data", () => {
-        if (output.includes("publication-prepared")) {
+        if (output.includes("publication-verified")) {
           clearTimeout(timer);
           resolve();
         }

@@ -1,10 +1,3 @@
-import {
-  appendFileSync,
-  mkdirSync,
-  statSync,
-  truncateSync,
-  unlinkSync,
-} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { AxiError } from "../errors.js";
 import { validateDependencyId, validateId } from "../id.js";
@@ -41,13 +34,7 @@ import type {
   Store,
   TaskSnapshot,
 } from "../store.js";
-import {
-  assertLockOwned,
-  atomicWrite,
-  readFileSafe,
-  withLock,
-  withLocks,
-} from "./lock.js";
+import { atomicWrite, readFileSafe, withLock, withLocks } from "./lock.js";
 import { taskVersion } from "../task-version.js";
 import {
   type BacklogDoc,
@@ -87,8 +74,7 @@ interface LoadedBacklogDoc {
 }
 
 interface ArchiveRestorePoint {
-  existed: boolean;
-  size: number;
+  content: string | undefined;
 }
 
 function today(): string {
@@ -1271,33 +1257,14 @@ export class MarkdownStore implements Store {
   private captureArchiveRestorePoint(
     path: string = this.archivePath,
   ): ArchiveRestorePoint {
-    try {
-      return { existed: true, size: statSync(path).size };
-    } catch (error) {
-      if (errno(error) === "ENOENT") return { existed: false, size: 0 };
-      throw error;
-    }
+    return { content: readFileSafe(path) };
   }
 
   private restoreArchive(
     point: ArchiveRestorePoint,
     path: string = this.archivePath,
   ): void {
-    assertLockOwned(path);
-    if (!point.existed) {
-      try {
-        unlinkSync(path);
-      } catch (error) {
-        if (errno(error) !== "ENOENT") throw error;
-      }
-      return;
-    }
-
-    try {
-      truncateSync(path, point.size);
-    } catch (error) {
-      if (errno(error) !== "ENOENT") throw error;
-    }
+    atomicWrite(path, point.content ?? "");
   }
 
   private appendArchive(lines: string[]): void {
@@ -1309,11 +1276,9 @@ export class MarkdownStore implements Store {
   }
 
   private appendArchiveBlock(path: string, lines: string[]): void {
-    assertLockOwned(path);
-    mkdirSync(dirname(path), { recursive: true });
     const stamp = this.now();
     const block = `\n## Archived ${stamp}\n${lines.join("\n")}\n`;
-    appendFileSync(path, block, "utf8");
+    atomicWrite(path, `${readFileSafe(path) ?? ""}${block}`);
   }
 
   async render(): Promise<number> {
