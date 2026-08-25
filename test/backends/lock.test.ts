@@ -273,9 +273,18 @@ describe("lock + atomic write", () => {
     const script = `
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
+      import { dirname } from "node:path";
       const touch = fs.utimesSync;
+      const rename = fs.renameSync;
       const sleeper = new Int32Array(new SharedArrayBuffer(4));
       let touches = 0;
+      fs.renameSync = (...args) => {
+        if (String(args[0]).includes(".publish-") &&
+            dirname(String(args[0])) !== dirname(String(args[1]))) {
+          throw new Error("publication temp is not beside its target");
+        }
+        return rename(...args);
+      };
       fs.utimesSync = (...args) => {
         touch(...args);
         if (String(args[0]).includes("/heartbeat-") && ++touches === 2) {

@@ -12,7 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { AxiError } from "../errors.js";
 
 /**
@@ -104,7 +104,35 @@ function isStale(lockPath: string, staleMs: number): boolean {
 }
 
 /** Reclaim by rename, so two waiters cannot both remove a new owner's lease. */
-function reclaimStale(lockPath: string, staleMs: number): boolean {
+function publicationTempPrefix(targetPath: string, token: string): string {
+  return `${basename(targetPath)}.publish-${token}-`;
+}
+
+function removePublicationTemps(targetPath: string, token: string): void {
+  const directory = dirname(targetPath);
+  const prefix = publicationTempPrefix(targetPath, token);
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch (error) {
+    if (errno(error) === "ENOENT") return;
+    throw error;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    try {
+      unlinkSync(join(directory, name));
+    } catch (error) {
+      if (errno(error) !== "ENOENT") throw error;
+    }
+  }
+}
+
+function reclaimStale(
+  targetPath: string,
+  lockPath: string,
+  staleMs: number,
+): boolean {
   if (!isStale(lockPath, staleMs)) return false;
   const quarantine = `${lockPath}.reclaim-${process.pid}-${randomNonce()}`;
   try {
@@ -124,6 +152,8 @@ function reclaimStale(lockPath: string, staleMs: number): boolean {
     }
     return false;
   }
+  const token = currentOwnerToken(quarantine);
+  if (token !== undefined) removePublicationTemps(targetPath, token);
   try {
     rmSync(quarantine, { recursive: true, force: true });
   } catch {
@@ -185,7 +215,7 @@ function createLease(
     ) {
       throw error;
     }
-    reclaimStale(lockPath, staleMs);
+    reclaimStale(targetPath, lockPath, staleMs);
     return undefined;
   }
   const heartbeatEvery = Math.max(10, Math.floor(staleMs / 3));
@@ -262,7 +292,7 @@ export function atomicWrite(path: string, content: string): void {
   const now = new Date();
   utimesSync(heartbeatPath(lockPath, token), now, now);
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${lockPath}/publish-${token}-${process.pid}-${Math.floor(
+  const tmp = `${path}.publish-${token}-${process.pid}-${Math.floor(
     performance.now() * 1000,
   )}-${randomNonce()}`;
   writeFileSync(tmp, content, "utf8");
