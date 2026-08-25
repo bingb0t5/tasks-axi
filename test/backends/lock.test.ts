@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -35,9 +36,9 @@ describe("lock + atomic write", () => {
     expect(readFileSafe(join(dir, "nope.md"))).toBeUndefined();
   });
 
-  it("atomicWrite writes content and leaves no temp file behind", () => {
+  it("atomicWrite writes content and leaves no temp file behind", async () => {
     const path = join(dir, "out.md");
-    atomicWrite(path, "hello world");
+    await withLock(path, () => atomicWrite(path, "hello world"));
     expect(readFileSync(path, "utf8")).toBe("hello world");
     const tmps = readdirSync(dir).filter((f) => f.includes(".tmp-"));
     expect(tmps).toHaveLength(0);
@@ -102,6 +103,25 @@ describe("lock + atomic write", () => {
     });
 
     expect(readFileSync(join(lockPath, "owner"), "utf8")).toBe("other-holder");
+    rmSync(lockPath, { recursive: true, force: true });
+  });
+
+  it("preserves a successor lease when an expired owner releases", async () => {
+    const path = join(dir, "successor.md");
+    const lockPath = `${path}.lock`;
+    const expiredPath = `${lockPath}.expired`;
+
+    await withLock(path, () => {
+      renameSync(lockPath, expiredPath);
+      mkdirSync(lockPath);
+      writeFileSync(join(lockPath, "owner"), "successor-owner");
+      writeFileSync(join(lockPath, "heartbeat"), "successor-owner");
+    });
+
+    expect(readFileSync(join(lockPath, "owner"), "utf8")).toBe(
+      "successor-owner",
+    );
+    rmSync(expiredPath, { recursive: true, force: true });
     rmSync(lockPath, { recursive: true, force: true });
   });
 
@@ -190,5 +210,24 @@ describe("lock + atomic write", () => {
     expect(maxActive).toBe(1);
     expect(isLocked(a)).toBe(false);
     expect(isLocked(b)).toBe(false);
+  });
+
+  it("serializes different backlogs that share an archive", async () => {
+    const archive = join(dir, "archive.md");
+    let active = 0;
+    let maxActive = 0;
+    const write = async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active -= 1;
+    };
+
+    await Promise.all([
+      withLocks([join(dir, "a.md"), archive], write),
+      withLocks([join(dir, "b.md"), archive], write),
+    ]);
+
+    expect(maxActive).toBe(1);
   });
 });

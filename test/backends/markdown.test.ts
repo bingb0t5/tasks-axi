@@ -1,5 +1,7 @@
 import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { isLocked } from "../../src/backends/lock.js";
 import { MarkdownStore } from "../../src/backends/markdown.js";
 import { readyTasks } from "../../src/derive.js";
 import { AxiError } from "../../src/errors.js";
@@ -379,6 +381,32 @@ describe("MarkdownStore", () => {
         expect(b.noteArchive()).toContain("- [ ] task-q1 - title");
         expect(b.noteArchive()).toContain("old note");
         expect(b.noteArchive()).toContain("second old note");
+      } finally {
+        b.cleanup();
+      }
+    });
+
+    it("holds the note archive lease while publishing both files", async () => {
+      const b = makeBacklog(
+        "# Backlog\n\n## Queued\n- [ ] task-q1 - title\n  old note\n\n## Done\n",
+      );
+      const noteArchivePath = join(b.dir, "shared-note-archive.md");
+      const store = new MarkdownStore({
+        path: b.path,
+        noteArchivePath,
+        now: () => "2026-07-01",
+      });
+      try {
+        const internals = store as unknown as MarkdownInternals;
+        const append = internals.appendNoteArchive.bind(store);
+        internals.appendNoteArchive = (lines: string[]) => {
+          expect(isLocked(noteArchivePath)).toBe(true);
+          append(lines);
+        };
+        await store.update("task-q1", {
+          body: "current note",
+          archiveBody: true,
+        });
       } finally {
         b.cleanup();
       }
@@ -1318,6 +1346,27 @@ describe("MarkdownStore", () => {
         expect(b.archive()).toContain("multi-line-w8");
         // the live file no longer contains the archived task
         expect(b.read()).not.toContain("- [x] multi-line-w8");
+      } finally {
+        b.cleanup();
+      }
+    });
+
+    it("holds the done archive lease while publishing both files", async () => {
+      const b = makeBacklog();
+      const archivePath = join(b.dir, "shared-done-archive.md");
+      const store = new MarkdownStore({
+        path: b.path,
+        archivePath,
+        now: () => "2026-07-01",
+      });
+      try {
+        const internals = store as unknown as MarkdownInternals;
+        const append = internals.appendArchive.bind(store);
+        internals.appendArchive = (lines: string[]) => {
+          expect(isLocked(archivePath)).toBe(true);
+          append(lines);
+        };
+        await store.prune({ state: "done", keep: 2, archive: true });
       } finally {
         b.cleanup();
       }

@@ -41,7 +41,13 @@ import type {
   Store,
   TaskSnapshot,
 } from "../store.js";
-import { atomicWrite, readFileSafe, withLock, withLocks } from "./lock.js";
+import {
+  assertLockOwned,
+  atomicWrite,
+  readFileSafe,
+  withLock,
+  withLocks,
+} from "./lock.js";
 import { taskVersion } from "../task-version.js";
 import {
   type BacklogDoc,
@@ -646,7 +652,10 @@ export class MarkdownStore implements Store {
   }
 
   async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
-    return withLock(this.path, () => {
+    const lockPaths = patch.archiveBody
+      ? [this.path, this.noteArchivePath]
+      : [this.path];
+    return withLocks(lockPaths, () => {
       const loaded = this.loadForUpdate();
       const { doc } = loaded;
       const found = this.findEntry(doc, id);
@@ -1204,7 +1213,10 @@ export class MarkdownStore implements Store {
   // -------------------------------------------------------------------------
 
   async prune(options: PruneOptions): Promise<PruneResult> {
-    return withLock(this.path, () => {
+    const lockPaths = options.archive
+      ? [this.path, this.archivePath]
+      : [this.path];
+    return withLocks(lockPaths, () => {
       const loaded = this.loadForUpdate();
       const { doc } = loaded;
       const section = doc.sections.find((s) => s.state === options.state);
@@ -1271,6 +1283,7 @@ export class MarkdownStore implements Store {
     point: ArchiveRestorePoint,
     path: string = this.archivePath,
   ): void {
+    assertLockOwned(path);
     if (!point.existed) {
       try {
         unlinkSync(path);
@@ -1296,6 +1309,7 @@ export class MarkdownStore implements Store {
   }
 
   private appendArchiveBlock(path: string, lines: string[]): void {
+    assertLockOwned(path);
     mkdirSync(dirname(path), { recursive: true });
     const stamp = this.now();
     const block = `\n## Archived ${stamp}\n${lines.join("\n")}\n`;

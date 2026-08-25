@@ -128,16 +128,35 @@ function sameOwner(lockPath: string, token: string): boolean {
 function releaseLock(lockPath: string, token: string, timer: NodeJS.Timeout) {
   clearInterval(timer);
   if (!sameOwner(lockPath, token)) return;
+  const quarantine = `${lockPath}.release-${process.pid}-${randomNonce()}`;
   try {
-    rmSync(lockPath, { recursive: true, force: true });
+    renameSync(lockPath, quarantine);
+  } catch (error) {
+    if (errno(error) === "ENOENT") return;
+    throw error;
+  }
+  if (!sameOwner(quarantine, token)) {
+    try {
+      renameSync(quarantine, lockPath);
+    } catch (error) {
+      if (errno(error) !== "EEXIST" && errno(error) !== "ENOENT") throw error;
+    }
+    return;
+  }
+  try {
+    rmSync(quarantine, { recursive: true, force: true });
   } catch (error) {
     if (errno(error) !== "ENOENT") throw error;
   }
 }
 
-function refreshOwnedLease(path: string): void {
+export function assertLockOwned(path: string): void {
   const token = heldLocks.getStore()?.get(resolve(path));
-  if (token === undefined) return;
+  if (token === undefined) {
+    throw new AxiError("backlog lock ownership is required", "LOCKED", [
+      "Run the mutation under the shared tasks-axi lease",
+    ]);
+  }
   const lockPath = `${path}.lock`;
   if (!sameOwner(lockPath, token)) {
     throw new AxiError("backlog lock ownership was lost", "LOCKED", [
@@ -175,14 +194,14 @@ export function readFileSafe(path: string): string | undefined {
 
 /** Write content atomically: temp file in the same dir, then rename over. */
 export function atomicWrite(path: string, content: string): void {
-  refreshOwnedLease(path);
+  assertLockOwned(path);
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${Math.floor(
     performance.now() * 1000,
   )}-${randomNonce()}`;
   writeFileSync(tmp, content, "utf8");
   try {
-    refreshOwnedLease(path);
+    assertLockOwned(path);
     renameSync(tmp, path);
   } catch (error) {
     try {
