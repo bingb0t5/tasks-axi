@@ -528,11 +528,6 @@ export async function showCommand(
   const positionals = requirePositionals(args, 1, 1, SHOW_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
 
-  const task = await store.get(id);
-  if (!task) throw notFound(id, { globals: context?.suggestionGlobals });
-
-  const all = (await store.list({})).items;
-  const isBlocked = blockedIds(all).has(id);
   if (json) {
     const snapshot = await store.getSnapshot(id);
     if (!snapshot) throw notFound(id, { globals: context?.suggestionGlobals });
@@ -541,12 +536,22 @@ export async function showCommand(
         ok: true,
         action: "show",
         version: snapshot.version,
-        task: taskToJson(snapshot.task, all, snapshot.version, true),
+        task: taskToJson(
+          snapshot.task,
+          snapshot.items,
+          snapshot.version,
+          true,
+        ),
       },
       null,
       2,
     );
   }
+
+  const task = await store.get(id);
+  if (!task) throw notFound(id, { globals: context?.suggestionGlobals });
+  const all = (await store.list({})).items;
+  const isBlocked = blockedIds(all).has(id);
 
   const blocks = [renderTaskDetail(task, all, full)];
   const help =
@@ -648,7 +653,7 @@ export async function updateCommand(
   const task = result.task;
   const changed = orderUpdateChanges(result.changed);
   const already = changed.length === 0;
-  const all = (await store.list({})).items;
+  const all = result.items;
   return renderMutation({
     json,
     confirm: already
@@ -660,11 +665,7 @@ export async function updateCommand(
       action: "update",
       ...(already ? { already: true } : {}),
       changed,
-      task: taskToJson(
-        task,
-        all,
-        (await store.getSnapshot(id))?.version,
-      ),
+      task: taskToJson(task, all, result.version),
     },
     detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
     suggestions: getSuggestions({

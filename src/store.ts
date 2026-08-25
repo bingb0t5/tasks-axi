@@ -56,6 +56,7 @@ export interface PruneResult {
 export interface TaskSnapshot {
   task: Task;
   version: string;
+  items: Task[];
 }
 
 export interface Store {

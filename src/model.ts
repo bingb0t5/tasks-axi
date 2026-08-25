@@ -145,6 +145,8 @@ export interface TaskUpdateResult {
   task: Task;
   /** Fields that actually changed; empty when the patch was idempotent. */
   changed: TaskUpdateChange[];
+  version: string;
+  items: Task[];
 }
 
 /** Options for a state transition. */

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   existsSync,
   mkdirSync,
@@ -25,7 +26,11 @@ let lockTokenCounter = 0;
 
 export interface LockHandle {
   release(): void;
+  path: string;
+  token: string;
 }
+
+const heldLocks = new AsyncLocalStorage<Map<string, string>>();
 
 export interface LockOptions {
   timeoutMs?: number;
@@ -95,6 +100,14 @@ function reclaimStale(lockPath: string, staleMs: number): boolean {
     if (errno(error) === "EEXIST" || errno(error) === "EPERM") return false;
     throw error;
   }
+  if (!isStale(quarantine, staleMs)) {
+    try {
+      renameSync(quarantine, lockPath);
+    } catch (error) {
+      if (errno(error) !== "EEXIST" && errno(error) !== "ENOENT") throw error;
+    }
+    return false;
+  }
   try {
     rmSync(quarantine, { recursive: true, force: true });
   } catch {
@@ -120,6 +133,19 @@ function releaseLock(lockPath: string, token: string, timer: NodeJS.Timeout) {
   } catch (error) {
     if (errno(error) !== "ENOENT") throw error;
   }
+}
+
+function refreshOwnedLease(path: string): void {
+  const token = heldLocks.getStore()?.get(resolve(path));
+  if (token === undefined) return;
+  const lockPath = `${path}.lock`;
+  if (!sameOwner(lockPath, token)) {
+    throw new AxiError("backlog lock ownership was lost", "LOCKED", [
+      "Retry the mutation against the latest backlog",
+    ]);
+  }
+  const now = new Date();
+  utimesSync(heartbeatPath(lockPath), now, now);
 }
 
 function lockedError(lockPath: string, staleMs: number): AxiError {
@@ -149,12 +175,14 @@ export function readFileSafe(path: string): string | undefined {
 
 /** Write content atomically: temp file in the same dir, then rename over. */
 export function atomicWrite(path: string, content: string): void {
+  refreshOwnedLease(path);
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${Math.floor(
     performance.now() * 1000,
   )}-${randomNonce()}`;
   writeFileSync(tmp, content, "utf8");
   try {
+    refreshOwnedLease(path);
     renameSync(tmp, path);
   } catch (error) {
     try {
@@ -199,7 +227,11 @@ async function acquireLock(
         }
       }, heartbeatEvery);
       timer.unref();
-      return { release: () => releaseLock(lockPath, token, timer) };
+      return {
+        path: resolve(targetPath),
+        token,
+        release: () => releaseLock(lockPath, token, timer),
+      };
     } catch (error) {
       if (errno(error) !== "EEXIST") throw error;
       if (reclaimStale(lockPath, staleMs)) continue;
@@ -221,7 +253,9 @@ export async function withLock<T>(
 ): Promise<T> {
   const handle = await acquireLock(path, options);
   try {
-    return await fn();
+    const locks = new Map(heldLocks.getStore());
+    locks.set(handle.path, handle.token);
+    return await heldLocks.run(locks, fn);
   } finally {
     handle.release();
   }
@@ -240,7 +274,9 @@ export async function withLocks<T>(
   const handles: LockHandle[] = [];
   try {
     for (const path of ordered) handles.push(await acquireLock(path, options));
-    return await fn();
+    const locks = new Map(heldLocks.getStore());
+    for (const handle of handles) locks.set(handle.path, handle.token);
+    return await heldLocks.run(locks, fn);
   } finally {
     for (const handle of handles.reverse()) handle.release();
   }

@@ -430,6 +430,7 @@ export class MarkdownStore implements Store {
     return {
       task: found.entry.task,
       version: taskVersion(found.section.state, found.entry.raw, found.entry.task),
+      items: this.allTasks(doc),
     };
   }
 
@@ -778,7 +779,14 @@ export class MarkdownStore implements Store {
           markChanged("links");
         }
       }
-      if (changed.length === 0) return { task, changed };
+      if (changed.length === 0) {
+        return {
+          task,
+          changed,
+          version: taskVersion(found.section.state, found.entry.raw, task),
+          items: this.allTasks(doc),
+        };
+      }
 
       task.links = deriveLinks(task.title);
       task.updated = this.now();
@@ -800,7 +808,21 @@ export class MarkdownStore implements Store {
         }
         throw error;
       }
-      return { task, changed };
+      const published = this.load();
+      const publishedEntry = this.findEntry(published, id);
+      if (!publishedEntry) {
+        throw new AxiError(`Task "${id}" not found after update`, "CONFLICT");
+      }
+      return {
+        task: publishedEntry.entry.task,
+        changed,
+        version: taskVersion(
+          publishedEntry.section.state,
+          publishedEntry.entry.raw,
+          publishedEntry.entry.task,
+        ),
+        items: this.allTasks(published),
+      };
     });
   }
 
