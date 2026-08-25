@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   atomicRemove,
@@ -79,12 +79,20 @@ describe("lock + atomic write", () => {
   it("fails closed when a held lock remains past the timeout", async () => {
     const path = join(dir, "b.md");
     const lockPath = `${path}.lock`;
-    writeFileSync(lockPath, "other-holder\n");
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, "owner-other-holder"), "other-holder");
+    writeFileSync(join(lockPath, "heartbeat-other-holder"), "other-holder");
+    writeFileSync(
+      join(lockPath, "manifest-other-holder"),
+      JSON.stringify([resolve(path)]),
+    );
 
     await expect(
       withLock(path, () => "never", { timeoutMs: 20, retryMs: 5 }),
     ).rejects.toMatchObject({ code: "LOCKED" });
-    expect(readFileSync(lockPath, "utf8")).toBe("other-holder\n");
+    expect(
+      readFileSync(join(lockPath, "heartbeat-other-holder"), "utf8"),
+    ).toBe("other-holder");
   });
 
   it("reclaims a stale lease without consulting PID liveness", async () => {
